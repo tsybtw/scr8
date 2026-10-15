@@ -501,7 +501,7 @@ impl Mon {
             w: area.w() as u32,
             h: area.h() as u32,
         };
-        let frame = capture::capture(region).ok()?;
+        let frame = capture::capture_gdi(region).ok()?;
         let (w, h) = (frame.width as i32, frame.height as i32);
         let mut bright = Dib::new(w, h)?;
         let mut dim = Dib::new(w, h)?;

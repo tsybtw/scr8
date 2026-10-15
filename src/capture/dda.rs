@@ -13,8 +13,9 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
@@ -80,7 +81,6 @@ pub fn warm_up() {
     if state.is_none() {
         *state = Some(match Dda::new() {
             Ok(mut d) => {
-                // Take the first frame now; it can take a while to arrive.
                 for a in &mut d.adapters {
                     for out in &mut a.outputs {
                         let _ = refresh(&a.device, &a.ctx, out, None);
@@ -176,13 +176,46 @@ impl Dda {
                         ));
                     }
                     let c = desc.DesktopCoordinates;
+                    let (w, h) = ((c.right - c.left) as u32, (c.bottom - c.top) as u32);
+                    let mut latest = None;
+                    if let Ok(seed) = super::windows::capture_gdi(Region {
+                        x: c.left,
+                        y: c.top,
+                        w,
+                        h,
+                    }) {
+                        let tex_desc = D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: 0,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                        };
+                        let sub = D3D11_SUBRESOURCE_DATA {
+                            pSysMem: seed.bgrx.as_ptr() as *const _ as _,
+                            SysMemPitch: w * 4,
+                            SysMemSlicePitch: 0,
+                        };
+                        let mut tex = None;
+                        if device.CreateTexture2D(&tex_desc, Some(&sub), Some(&mut tex)).is_ok() {
+                            latest = tex;
+                        }
+                    }
                     outputs.push(Output {
                         left: c.left,
                         top: c.top,
                         right: c.right,
                         bottom: c.bottom,
                         dupl,
-                        latest: None,
+                        latest,
                     });
                 }
                 if !outputs.is_empty() {
@@ -268,13 +301,27 @@ fn refresh(
     out: &mut Output,
     area: Option<(&ID3D11Texture2D, &D3D11_BOX)>,
 ) -> windows::core::Result<()> {
-    // Right after opening, the first frame can take a moment to arrive.
-    let timeout = if out.latest.is_some() { 0 } else { 200 };
+    let timeout = if out.latest.is_some() { 0 } else { 10 };
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource: Option<IDXGIResource> = None;
     match unsafe { out.dupl.AcquireNextFrame(timeout, &mut info, &mut resource) } {
         Ok(()) => {
             let result = (|| {
+                // If LastPresentTime is 0 or no desktop resource was returned,
+                // the OS did not present a new desktop frame (e.g. pointer-only update
+                // or initial unpresented frame). Do not overwrite `latest` with a blank frame.
+                if info.LastPresentTime == 0 || resource.is_none() {
+                    if let (Some((staging, b)), Some(latest)) = (area, &out.latest) {
+                        unsafe { ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, latest, 0, Some(b)) };
+                        return Ok(());
+                    }
+                    return if out.latest.is_some() {
+                        Ok(())
+                    } else {
+                        Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+                    };
+                }
+
                 let frame: ID3D11Texture2D = resource
                     .ok_or_else(|| {
                         windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
@@ -304,6 +351,9 @@ fn refresh(
                 if let Some(latest) = &out.latest {
                     unsafe { ctx.CopyResource(latest, &frame) };
                 }
+                // Flush to guarantee the copies above have landed before
+                // ReleaseFrame returns the surface to the pool.
+                unsafe { ctx.Flush() };
                 Ok(())
             })();
             unsafe { out.dupl.ReleaseFrame()? };

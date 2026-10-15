@@ -10,11 +10,8 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 pub use macos::{capture, ensure_permission};
-/// The GDI path on its own, for comparing speeds in the benchmark.
-#[cfg(all(windows, test))]
-pub use windows::capture_gdi;
 #[cfg(windows)]
-pub use windows::{capture, ensure_permission};
+pub use windows::{capture, capture_gdi, ensure_permission};
 
 /// The whole main display, in capture coordinates.
 #[cfg(feature = "selftest")]

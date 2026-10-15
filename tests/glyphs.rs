@@ -14,7 +14,8 @@ const UI_FILES: &[&str] = &[
 #[test]
 fn ui_text_has_no_missing_glyphs() {
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(Default::default(), |_| {});
+    let mut output = ctx.run_ui(Default::default(), |_| {});
+    output.textures_delta.clear();
     let font = egui::FontId::proportional(14.0);
     // `Fonts::has_glyph` reports false negatives for glyphs that live in the
     // same face as the replacement square, so compare rendered glyphs instead.
