@@ -1456,6 +1456,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2748,7 +2754,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scr8"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",
@@ -2760,6 +2766,7 @@ dependencies = [
  "epaint_default_fonts",
  "flate2",
  "global-hotkey",
+ "jpeg-encoder",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",

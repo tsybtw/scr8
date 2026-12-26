@@ -1,5 +1,5 @@
 //! The background service: hotkeys, capture, the tray icon and the area
-//! picker for edit hotkeys. It has no window of its own; the settings window
+//! picker for edit hotkeys and free-area shots. It has no window of its own; the settings window
 //! is a separate process (see `app`) that it starts on demand and talks to
 //! over `ipc`. With "keep settings in memory" off, that process exits when
 //! its window closes, leaving only this small one running.
@@ -14,7 +14,8 @@ use crossbeam_channel::Sender;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use crate::config::{Config, Region};
+use crate::capture::Frame;
+use crate::config::{BindKind, Config, Region};
 use crate::engine::{Engine, Target};
 use crate::hotkey::Hotkey;
 use crate::ipc::{self, Status, ToService, ToSettings};
@@ -28,11 +29,19 @@ mod selftest;
 /// Hands an event to the service loop, from any thread.
 type Waker = Arc<dyn Fn(Wake) + Send + Sync>;
 
+/// A hotkey that opens the area picker, with its bind.
+#[derive(Clone, Copy)]
+enum PickerKey {
+    /// Change the bind's saved area.
+    Edit(u64),
+    /// Take a free-area shot.
+    Shoot(u64),
+}
+
 /// Everything that wakes the service loop.
 enum Wake {
     Tray(TrayCmd),
-    /// An edit hotkey for this bind was pressed.
-    Edit(u64),
+    Picker(PickerKey),
     /// scr8 was launched again: show the settings window.
     ShowSettings,
     Connected(ipc::Sender),
@@ -42,6 +51,11 @@ enum Wake {
         id: u64,
         region: Option<Region>,
         reopen: bool,
+    },
+    /// A free-area shot is over (`None` if cancelled).
+    Shot {
+        id: u64,
+        frame: Option<Frame>,
     },
     /// Something changed in the engine (e.g. an error).
     Engine,
@@ -67,7 +81,7 @@ struct Service {
     registered: Vec<HotKey>,
     /// Shot-hotkey id → bind id, for the self-test.
     shot_ids: HashMap<u64, u32>,
-    edit_keys: Arc<RwLock<HashMap<u32, u64>>>,
+    picker_keys: Arc<RwLock<HashMap<u32, PickerKey>>>,
     bind_errors: HashMap<u64, String>,
     tray: Option<Tray>,
     errors_seen: u64,
@@ -90,7 +104,7 @@ impl Service {
     fn new(wake: Waker, open_on_start: bool, instance: single::Primary) -> Self {
         let cfg = Config::load();
         let w = wake.clone();
-        let (engine, key_tx) = Engine::start(cfg.png_level, move || w(Wake::Engine));
+        let (engine, key_tx) = Engine::start(cfg.encoding(), move || w(Wake::Engine));
         Self {
             wake,
             quit: false,
@@ -100,7 +114,7 @@ impl Service {
             manager: None,
             registered: Vec::new(),
             shot_ids: HashMap::new(),
-            edit_keys: Arc::default(),
+            picker_keys: Arc::default(),
             bind_errors: HashMap::new(),
             tray: None,
             errors_seen: 0,
@@ -128,18 +142,18 @@ impl Service {
             let _ = autostart::apply(true);
         }
 
-        // Screenshot hotkeys go straight to the capture thread; edit
-        // hotkeys come to this loop to open the area picker.
+        // Fixed-area hotkeys go straight to the capture thread; the others
+        // come to this loop to open the area picker.
         let (keys, key_tx, p) = (
-            self.edit_keys.clone(),
+            self.picker_keys.clone(),
             self.key_tx.clone(),
             self.wake.clone(),
         );
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             match keys.read().unwrap().get(&e.id) {
-                Some(&bind) => {
+                Some(&key) => {
                     if e.state == HotKeyState::Pressed {
-                        p(Wake::Edit(bind));
+                        p(Wake::Picker(key));
                     }
                 }
                 None => {
@@ -280,7 +294,7 @@ impl Service {
         self.bind_errors.clear();
         self.shot_ids.clear();
         let mut targets = HashMap::new();
-        let mut edits = HashMap::new();
+        let mut picker_keys = HashMap::new();
         let mut used = HashSet::new();
         if !self.paused {
             for b in self.cfg.binds.iter().filter(|b| b.enabled) {
@@ -307,7 +321,14 @@ impl Service {
                         }
                     }
                 };
-                if let (Some(hk), Some(region), Some(folder)) = (&b.hotkey, b.region, &b.folder)
+                if b.kind == BindKind::Free {
+                    if let (Some(hk), true) = (&b.hotkey, b.is_ready())
+                        && let Some(id) = register(hk, "Hotkey")
+                    {
+                        picker_keys.insert(id, PickerKey::Shoot(b.id));
+                    }
+                } else if let (Some(hk), Some(region), Some(folder)) =
+                    (&b.hotkey, b.region, &b.folder)
                     && let Some(id) = register(hk, "Hotkey")
                 {
                     targets.insert(
@@ -323,7 +344,7 @@ impl Service {
                 if let Some(hk) = &b.edit_hotkey
                     && let Some(id) = register(hk, "Edit hotkey")
                 {
-                    edits.insert(id, b.id);
+                    picker_keys.insert(id, PickerKey::Edit(b.id));
                 }
                 if !errors.is_empty() {
                     self.bind_errors.insert(b.id, errors.join(". "));
@@ -331,12 +352,12 @@ impl Service {
             }
         }
         *self.engine.targets.write().unwrap() = targets;
-        *self.edit_keys.write().unwrap() = edits;
+        *self.picker_keys.write().unwrap() = picker_keys;
     }
 
     fn reload(&mut self) {
         self.cfg = Config::load();
-        self.engine.set_level(self.cfg.png_level);
+        self.engine.set_encoding(self.cfg.encoding());
         self.sync_hotkeys();
         self.send_status(true);
     }
@@ -400,6 +421,30 @@ impl Service {
         });
     }
 
+    /// Opens the picker for a free-area shot. The settings window isn't
+    /// hidden: whatever is on screen can be captured.
+    fn shoot_area(&mut self, id: u64) {
+        if self.picking || self.paused {
+            return;
+        }
+        self.picking = true;
+        let p = self.wake.clone();
+        std::thread::spawn(move || {
+            let frame = picker::shoot_area();
+            p(Wake::Shot { id, frame });
+        });
+    }
+
+    fn shot(&mut self, id: u64, frame: Option<Frame>) {
+        self.picking = false;
+        if let Some(frame) = frame
+            && let Some(bind) = self.cfg.binds.iter().find(|b| b.id == id)
+            && let Some(folder) = &bind.folder
+        {
+            self.engine.store(frame, folder, &bind.name);
+        }
+    }
+
     fn picked(&mut self, id: u64, region: Option<Region>, reopen: bool) {
         self.picking = false;
         if let Some(region) = region {
@@ -426,7 +471,8 @@ impl Service {
         match event {
             Wake::Tray(TrayCmd::Show) | Wake::ShowSettings => self.open_settings(),
             Wake::Tray(TrayCmd::Quit) => self.quit = true,
-            Wake::Edit(id) => self.edit_area(id),
+            Wake::Picker(PickerKey::Edit(id)) => self.edit_area(id),
+            Wake::Picker(PickerKey::Shoot(id)) => self.shoot_area(id),
             Wake::Connected(link) => {
                 self.link = Some(link);
                 self.send_status(true);
@@ -473,6 +519,7 @@ impl Service {
                 ToService::Visible(v) => self.settings_visible = v,
             },
             Wake::Picked { id, region, reopen } => self.picked(id, region, reopen),
+            Wake::Shot { id, frame } => self.shot(id, frame),
             Wake::Engine => {}
             #[cfg(feature = "selftest")]
             Wake::SelfTest(step) => self.self_test_step(step),

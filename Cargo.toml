@@ -1,6 +1,6 @@
 [package]
 name = "scr8"
-version = "1.4.2"
+version = "1.5.0"
 description = "Instant region screenshots bound to global hotkeys"
 license = "MIT"
 rust-version = "1.98"
@@ -20,6 +20,8 @@ eframe = { version = "0.36.2", default-features = false, features = ["glow", "wg
 # Pure-Rust zlib-rs backend makes the Balanced/Best PNG levels ~2.5x faster.
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 global-hotkey = "0.8.0"
+# JPG output; SIMD picks AVX2 at run time when the CPU has it.
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 png = "0.18.1"
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }

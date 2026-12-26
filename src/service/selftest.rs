@@ -9,6 +9,7 @@ use std::time::Duration;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
 use super::{Service, Wake, Waker};
+use crate::config::BindKind;
 use crate::ipc::ToSettings;
 use crate::{capture, picker};
 
@@ -20,6 +21,11 @@ pub(super) enum Step {
     Snap(&'static str),
     EditArea,
     ClosePicker,
+    /// Open the picker of the first free-area bind.
+    FreeShot,
+    /// Mouse input for that picker.
+    #[cfg(windows)]
+    Mouse(&'static [crate::overlay_win::TestInput]),
     Finish,
 }
 
@@ -39,6 +45,31 @@ pub(super) fn start(wake: Waker) {
         step(Step::Snap("settings.png"), 500);
         step(Step::EditArea, 3000);
         step(Step::Snap("picker.png"), 500);
+        step(Step::ClosePicker, 1500);
+        // A free-area shot: drag and let go (nothing may be saved), then
+        // drag again and confirm. macOS only checks how it looks.
+        step(Step::FreeShot, 3000);
+        step(Step::Snap("free-start.png"), 500);
+        #[cfg(windows)]
+        {
+            use crate::overlay_win::TestInput::*;
+            step(
+                Step::Mouse(&[LeftDown(300, 200), Drag(500, 300), Drag(700, 500)]),
+                700,
+            );
+            step(Step::Snap("free-drag.png"), 500);
+            step(Step::Mouse(&[LeftUp(700, 500)]), 700);
+            step(Step::Snap("free-dropped.png"), 500);
+            step(
+                Step::Mouse(&[
+                    LeftDown(200, 150),
+                    Drag(300, 200),
+                    Drag(520, 330),
+                    RightDown(520, 330),
+                ]),
+                1500,
+            );
+        }
         step(Step::ClosePicker, 1500);
         // Unload the window and open a fresh one.
         step(Step::CloseSettings, 2000);
@@ -85,6 +116,14 @@ impl Service {
                 }
             }
             Step::ClosePicker => picker::cancel(),
+            Step::FreeShot => {
+                let free = |b: &&crate::config::Bind| b.kind == BindKind::Free;
+                if let Some(id) = self.cfg.binds.iter().find(free).map(|b| b.id) {
+                    self.shoot_area(id);
+                }
+            }
+            #[cfg(windows)]
+            Step::Mouse(inputs) => crate::overlay_win::send_test_input(inputs),
             Step::Finish => {
                 let report = serde_json::json!({
                     "saved": self.engine.saved.load(Ordering::Relaxed),

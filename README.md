@@ -82,6 +82,19 @@ hide under the **^** arrow), on a Mac it's in the menu bar (choose
 Done: a green **active** label appears on the right of the bind. Pressing
 the combination now saves a screenshot to the chosen folder.
 
+**Free-area bind** (a new area every time):
+
+Click **New free-area bind**, choose the folder and press the key
+combination. Then, in any app:
+
+1. Press the combination. The screen freezes.
+2. Hold the **left** mouse button and drag over the area.
+3. **Without letting go of the left button, click the right one.** The
+   screenshot is saved.
+
+If you let go of the left button first, the area is cleared and you can drag
+again. **Esc** cancels. The steps are also shown on the screen.
+
 **Bind buttons:**
 
 | Button | What it does |
@@ -116,9 +129,11 @@ start with it.
   to dismiss it.
 - **A red message on a bind** means the combination is already used by
   another bind or another app. Click **Change** and pick a different one.
-- **Quality.** Screenshots are always saved as lossless PNG; the
-  compression level on the **Advanced** tab changes only file size and
-  save time:
+- **PNG or JPG.** Choose the format on the **Advanced** tab; it applies to
+  all binds. PNG (default) keeps every pixel. JPG files are much smaller for
+  photos and video but lose a little quality; the slider sets how much.
+- **PNG compression** on the **Advanced** tab changes only file size and
+  save time, never quality:
   - **Fast** (default): fast save, medium-sized files.
   - **No compression**: about as fast as Fast, but huge files.
   - **Balanced**: slower save, files slightly smaller than Fast.

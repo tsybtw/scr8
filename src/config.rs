@@ -31,11 +31,24 @@ impl Region {
     }
 }
 
+/// What a bind's hotkey captures.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BindKind {
+    /// The saved area, at once.
+    #[default]
+    Fixed,
+    /// Freezes the screen and lets the user drag an area each time.
+    Free,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Bind {
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub kind: BindKind,
     pub hotkey: Option<Hotkey>,
+    /// Unused by [`BindKind::Free`].
     pub region: Option<Region>,
     pub folder: Option<PathBuf>,
     /// A disabled bind keeps its settings but registers no hotkeys.
@@ -48,6 +61,15 @@ pub struct Bind {
 
 fn enabled_default() -> bool {
     true
+}
+
+impl Bind {
+    /// Everything its hotkey needs is set.
+    pub fn is_ready(&self) -> bool {
+        self.hotkey.is_some()
+            && self.folder.is_some()
+            && (self.region.is_some() || self.kind == BindKind::Free)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -79,13 +101,32 @@ impl PngLevel {
             Self::Best => "Much slower, files only a bit smaller than Balanced",
         }
     }
+}
 
-    pub fn to_u8(self) -> u8 {
-        self as u8
-    }
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpg,
+}
 
-    pub fn from_u8(v: u8) -> Self {
-        Self::ALL.get(v as usize).copied().unwrap_or_default()
+/// JPG quality offered in the settings.
+pub const JPG_QUALITY: std::ops::RangeInclusive<u8> = 50..=100;
+
+/// How to write a screenshot: the format with its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Png(PngLevel),
+    /// Quality, 1–100.
+    Jpg(u8),
+}
+
+impl Encoding {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png(_) => "png",
+            Self::Jpg(_) => "jpg",
+        }
     }
 }
 
@@ -93,7 +134,9 @@ impl PngLevel {
 #[serde(default)]
 pub struct Config {
     pub binds: Vec<Bind>,
+    pub format: ImageFormat,
     pub png_level: PngLevel,
+    pub jpg_quality: u8,
     pub autostart: bool,
     /// Keep the settings window process loaded (opens instantly) instead of
     /// unloading it when closed (saves memory).
@@ -105,7 +148,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             binds: Vec::new(),
+            format: ImageFormat::default(),
             png_level: PngLevel::default(),
+            jpg_quality: 90,
             autostart: true,
             keep_settings_open: true,
             next_id: 0,
@@ -150,7 +195,20 @@ impl Config {
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
-    pub fn new_bind(&mut self) -> &mut Bind {
+    pub fn encoding(&self) -> Encoding {
+        match self.format {
+            ImageFormat::Png => Encoding::Png(self.png_level),
+            ImageFormat::Jpg => Encoding::Jpg(self.jpg_quality()),
+        }
+    }
+
+    /// The quality within the offered range, whatever the file says.
+    pub fn jpg_quality(&self) -> u8 {
+        self.jpg_quality
+            .clamp(*JPG_QUALITY.start(), *JPG_QUALITY.end())
+    }
+
+    pub fn new_bind(&mut self, kind: BindKind) -> &mut Bind {
         self.next_id = self
             .next_id
             .max(self.binds.iter().map(|b| b.id).max().unwrap_or(0))
@@ -159,6 +217,7 @@ impl Config {
         self.binds.push(Bind {
             id: self.next_id,
             name: format!("Bind {n}"),
+            kind,
             hotkey: None,
             region: None,
             folder: None,
@@ -166,5 +225,32 @@ impl Config {
             edit_hotkey: None,
         });
         self.binds.last_mut().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_older_versions_still_load() {
+        let old = r#"{"binds":[{"id":3,"name":"A","hotkey":null,
+            "region":{"x":1,"y":2,"w":3,"h":4},"folder":"x"}],
+            "png_level":"Best","autostart":false,"next_id":3}"#;
+        let cfg: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.binds[0].kind, BindKind::Fixed);
+        assert_eq!(cfg.encoding(), Encoding::Png(PngLevel::Best));
+    }
+
+    #[test]
+    fn jpg_quality_is_kept_in_range() {
+        for (stored, used) in [(0, 50), (90, 90), (255, 100)] {
+            let cfg = Config {
+                format: ImageFormat::Jpg,
+                jpg_quality: stored,
+                ..Default::default()
+            };
+            assert_eq!(cfg.encoding(), Encoding::Jpg(used));
+        }
     }
 }

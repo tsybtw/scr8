@@ -9,7 +9,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui::{self, Color32, RichText, ViewportCommand};
 
-use crate::config::{Config, PngLevel, Region};
+use crate::config::{BindKind, Config, Encoding, ImageFormat, JPG_QUALITY, PngLevel, Region};
 use crate::hotkey::Hotkey;
 use crate::ipc::{self, Status, ToService, ToSettings};
 use crate::{autostart, bench, capture, picker};
@@ -343,12 +343,27 @@ impl App {
     }
 
     fn binds_tab(&mut self, ui: &mut egui::Ui) {
-        if ui.button("➕ New bind").clicked() {
-            let id = self.cfg.new_bind().id;
-            self.save();
-            self.wizard = Some((id, Wizard::Folder));
-            self.start_select(ui.ctx(), id);
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .button("➕ New bind")
+                .on_hover_text("Captures the same area at every press")
+                .clicked()
+            {
+                let id = self.cfg.new_bind(BindKind::Fixed).id;
+                self.save();
+                self.wizard = Some((id, Wizard::Folder));
+                self.start_select(ui.ctx(), id);
+            }
+            if ui
+                .button("➕ New free-area bind")
+                .on_hover_text("Freezes the screen so you can drag a new area at every press")
+                .clicked()
+            {
+                let id = self.cfg.new_bind(BindKind::Free).id;
+                self.save();
+                self.wizard = Some((id, Wizard::Folder));
+            }
+        });
         ui.add_space(4.0);
 
         if self.cfg.binds.is_empty() {
@@ -373,6 +388,7 @@ impl App {
                     let Some(b) = self.cfg.binds.iter_mut().find(|b| b.id == id) else {
                         continue;
                     };
+                    let free = b.kind == BindKind::Free;
                     egui::Frame::group(ui.style())
                         .inner_margin(10.0)
                         .corner_radius(6.0)
@@ -400,12 +416,9 @@ impl App {
                                         {
                                             action = Some((id, Action::Toggle));
                                         }
-                                        let ready = b.hotkey.is_some()
-                                            && b.region.is_some()
-                                            && b.folder.is_some();
                                         if !b.enabled {
                                             ui.label(RichText::new("off").weak());
-                                        } else if error.is_none() && ready {
+                                        } else if error.is_none() && b.is_ready() {
                                             status_dot(
                                                 ui,
                                                 "active",
@@ -450,6 +463,7 @@ impl App {
                                     ui.label("Area");
                                     value_cell(ui, |ui| {
                                         let text = match b.region {
+                                            _ if free => RichText::new("dragged at every press"),
                                             Some(r) => RichText::new(format!(
                                                 "{} × {}  at  {}, {}",
                                                 r.w, r.h, r.x, r.y
@@ -459,6 +473,16 @@ impl App {
                                         ui.add(egui::Label::new(text).truncate());
                                     });
                                     ui.horizontal(|ui| {
+                                        if free {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Hold left + drag, click right to save",
+                                                )
+                                                .weak(),
+                                            )
+                                            .on_hover_text(FREE_HELP);
+                                            return;
+                                        }
                                         let label = if b.region.is_some() {
                                             "Edit area"
                                         } else {
@@ -560,21 +584,60 @@ impl App {
     }
 
     fn advanced_tab(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        ui.heading("PNG compression");
-        ui.label(RichText::new("Screenshots are always lossless PNG: the level changes only file size and save time. Results depend on the computer and on what's on screen, so check them with the test below.").weak());
-        ui.add_space(4.0);
-        let mut level = self.cfg.png_level;
-        for l in PngLevel::ALL {
-            ui.radio_value(&mut level, l, format!("{}  —  {}", l.label(), l.hint()));
-        }
-        if level != self.cfg.png_level {
-            self.cfg.png_level = level;
+        ui.heading("File format");
+        let mut format = self.cfg.format;
+        ui.radio_value(
+            &mut format,
+            ImageFormat::Png,
+            "PNG  —  Lossless: every pixel is kept (recommended)",
+        );
+        ui.radio_value(
+            &mut format,
+            ImageFormat::Jpg,
+            "JPG  —  Much smaller files for photos and video, slightly lossy",
+        );
+        if format != self.cfg.format {
+            self.cfg.format = format;
             self.save();
         }
 
         ui.add_space(12.0);
+        match format {
+            ImageFormat::Png => {
+                ui.heading("PNG compression");
+                ui.label(RichText::new("The level changes only file size and save time, never quality. Results depend on the computer and on what's on screen, so check them with the test below.").weak());
+                ui.add_space(4.0);
+                let mut level = self.cfg.png_level;
+                for l in PngLevel::ALL {
+                    ui.radio_value(&mut level, l, format!("{}  —  {}", l.label(), l.hint()));
+                }
+                if level != self.cfg.png_level {
+                    self.cfg.png_level = level;
+                    self.save();
+                }
+            }
+            ImageFormat::Jpg => {
+                ui.heading("JPG quality");
+                ui.label(
+                    RichText::new(
+                        "Higher is sharper and bigger. From 90 up, colored text stays crisp too.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                let mut quality = self.cfg.jpg_quality();
+                let slider = ui.add(egui::Slider::new(&mut quality, JPG_QUALITY));
+                self.cfg.jpg_quality = quality;
+                // Write the file once per drag, not at every step of it.
+                if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                    self.save();
+                }
+            }
+        }
+
+        ui.add_space(12.0);
         ui.heading("Speed test");
-        ui.label(RichText::new("Captures an area and encodes it with every level to show real timings and sizes on this computer.").weak());
+        ui.label(RichText::new("Captures an area and encodes it in every way to show real timings and sizes on this computer.").weak());
         ui.add_space(4.0);
 
         let primary = frame
@@ -636,8 +699,9 @@ impl App {
             {
                 let (tx, rx) = unbounded();
                 let c = ui.ctx().clone();
+                let quality = self.cfg.jpg_quality();
                 std::thread::spawn(move || {
-                    let _ = tx.send(bench::run(r));
+                    let _ = tx.send(bench::run(r, quality));
                     c.request_repaint();
                 });
                 self.bench_rx = Some(rx);
@@ -663,15 +727,19 @@ impl App {
                     .num_columns(5)
                     .spacing([18.0, 4.0])
                     .show(ui, |ui| {
-                        for h in ["Level", "Encode", "Write", "Total", "Size"] {
+                        for h in ["Format", "Encode", "Write", "Total", "Size"] {
                             ui.label(RichText::new(h).strong());
                         }
                         ui.end_row();
                         for row in &rep.rows {
-                            let name = if row.level == self.cfg.png_level {
-                                RichText::new(format!("{} ✔", row.level.label())).strong()
+                            let name = match row.encoding {
+                                Encoding::Png(level) => format!("PNG {}", level.label()),
+                                Encoding::Jpg(quality) => format!("JPG {quality}"),
+                            };
+                            let name = if row.encoding == self.cfg.encoding() {
+                                RichText::new(format!("{name} ✔")).strong()
                             } else {
-                                RichText::new(row.level.label())
+                                RichText::new(name)
                             };
                             ui.label(name);
                             ui.label(format!("{:.1} ms", row.encode_ms));
@@ -820,6 +888,11 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
+
+const FREE_HELP: &str = "Press the hotkey: the screen freezes.\n\
+    1.  Hold the left mouse button and drag over the area.\n\
+    2.  Still holding it, click the right button to save.\n\
+    Letting go of the left button clears the area. Esc cancels.";
 
 /// Middle column of a bind card. A fixed width lines the buttons up across
 /// all cards; long values are cut with an ellipsis.

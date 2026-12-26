@@ -1,6 +1,6 @@
-//! PNG encoding.
+//! PNG and JPG encoding.
 //!
-//! The compressed levels split the image into horizontal stripes that are
+//! The compressed PNG levels split the image into horizontal stripes that are
 //! filtered and deflated on all cores at once, then joined into one ordinary
 //! zlib stream: each stripe ends on a byte boundary (sync flush) and only the
 //! last one is final, so any PNG reader decodes the result. On a 2560x1440
@@ -11,7 +11,27 @@
 use std::thread;
 
 use crate::capture::Frame;
-use crate::config::PngLevel;
+use crate::config::{Encoding, PngLevel};
+
+pub fn encode(frame: &Frame, encoding: Encoding) -> Result<Vec<u8>, String> {
+    match encoding {
+        Encoding::Png(level) => encode_png(frame, level),
+        Encoding::Jpg(quality) => encode_jpg(frame, quality),
+    }
+}
+
+fn encode_jpg(frame: &Frame, quality: u8) -> Result<Vec<u8>, String> {
+    let (Ok(w), Ok(h)) = (u16::try_from(frame.width), u16::try_from(frame.height)) else {
+        return Err("The area is too large for JPG (65535 px at most); use PNG".into());
+    };
+    let mut out = Vec::with_capacity(frame.bgrx.len() / 8 + 1024);
+    // From quality 90 up the encoder keeps full color resolution, which
+    // colored text needs to stay sharp.
+    jpeg_encoder::Encoder::new(&mut out, quality)
+        .encode(&frame.bgrx, w, h, jpeg_encoder::ColorType::Bgra)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
 
 pub fn encode_png(frame: &Frame, level: PngLevel) -> Result<Vec<u8>, String> {
     match level {
@@ -318,6 +338,34 @@ mod tests {
                 assert!(pixels == expected, "{level:?} {w}x{h}: pixels differ");
             }
         }
+    }
+
+    #[test]
+    fn jpg_has_the_right_size_and_shrinks_with_quality() {
+        for (w, h) in [(1, 1), (333, 1), (640, 481)] {
+            let frame = sample(w, h);
+            let jpg = |q| encode(&frame, Encoding::Jpg(q)).unwrap();
+            let (low, high) = (jpg(50), jpg(100));
+            for bytes in [&low, &high] {
+                assert_eq!(bytes[..3], [0xFF, 0xD8, 0xFF]);
+                assert_eq!(bytes[bytes.len() - 2..], [0xFF, 0xD9]);
+                // Start-of-frame segment: length, precision, height, width.
+                let sof = bytes.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+                let be = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+                assert_eq!((be(sof + 7), be(sof + 5)), (w, h));
+            }
+            assert!(low.len() <= high.len());
+        }
+    }
+
+    #[test]
+    fn jpg_refuses_areas_it_cannot_store() {
+        let frame = Frame {
+            width: 70_000,
+            height: 1,
+            bgrx: vec![0; 280_000],
+        };
+        assert!(encode(&frame, Encoding::Jpg(90)).is_err());
     }
 
     #[test]

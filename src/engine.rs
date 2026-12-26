@@ -1,11 +1,11 @@
 //! Hotkey → capture → save pipeline.
 //!
 //! One dedicated thread does nothing but grab raw pixels, so a burst of key
-//! presses is never lost; PNG encoding and disk writes run on a worker pool.
+//! presses is never lost; encoding and disk writes run on a worker pool.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
@@ -13,8 +13,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
 use crate::capture::{self, Frame};
-use crate::config::{PngLevel, Region};
-use crate::encode::encode_png;
+use crate::config::{Encoding, Region};
+use crate::encode::encode;
 
 #[derive(Clone)]
 pub struct Target {
@@ -26,14 +26,16 @@ pub struct Target {
 struct Job {
     frame: Frame,
     path: PathBuf,
-    level: PngLevel,
+    encoding: Encoding,
 }
 
 #[derive(Clone)]
 pub struct Engine {
     /// Hotkey id → what to capture. Swapped wholesale when binds change.
     pub targets: Arc<RwLock<HashMap<u32, Target>>>,
-    pub level: Arc<AtomicU8>,
+    encoding: Arc<RwLock<Encoding>>,
+    names: Arc<Mutex<NameGen>>,
+    jobs: Sender<Job>,
     pub saved: Arc<AtomicU64>,
     pub last_error: Arc<Mutex<Option<String>>>,
     /// Bumped on every failure so the UI can tell new errors from old ones.
@@ -44,18 +46,20 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(
-        level: PngLevel,
+        encoding: Encoding,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> (Self, Sender<GlobalHotKeyEvent>) {
+        let (job_tx, job_rx) = unbounded::<Job>();
         let engine = Self {
             targets: Arc::default(),
-            level: Arc::new(AtomicU8::new(level.to_u8())),
+            encoding: Arc::new(RwLock::new(encoding)),
+            names: Arc::default(),
+            jobs: job_tx,
             saved: Arc::default(),
             last_error: Arc::default(),
             errors: Arc::default(),
             wake: Arc::new(wake),
         };
-        let (job_tx, job_rx) = unbounded::<Job>();
         let workers = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -73,18 +77,32 @@ impl Engine {
         let e = engine.clone();
         thread::Builder::new()
             .name("scr8-capture".into())
-            .spawn(move || e.capture_loop(key_rx, job_tx))
+            .spawn(move || e.capture_loop(key_rx))
             .expect("spawn capture");
         (engine, key_tx)
     }
 
-    pub fn set_level(&self, level: PngLevel) {
-        self.level.store(level.to_u8(), Ordering::Relaxed);
+    pub fn set_encoding(&self, encoding: Encoding) {
+        *self.encoding.write().unwrap() = encoding;
     }
 
-    fn capture_loop(&self, keys: Receiver<GlobalHotKeyEvent>, jobs: Sender<Job>) {
+    /// Queues a captured picture for encoding and saving.
+    pub fn store(&self, frame: Frame, folder: &Path, name: &str) {
+        let encoding = *self.encoding.read().unwrap();
+        let path = self
+            .names
+            .lock()
+            .unwrap()
+            .next(folder, name, encoding.extension());
+        let _ = self.jobs.send(Job {
+            frame,
+            path,
+            encoding,
+        });
+    }
+
+    fn capture_loop(&self, keys: Receiver<GlobalHotKeyEvent>) {
         capture::warm_up();
-        let mut names = NameGen::default();
         // Windows registers hotkeys with MOD_NOREPEAT, so holding a combo
         // already yields a single event. macOS needs explicit tracking.
         #[cfg(target_os = "macos")]
@@ -107,11 +125,7 @@ impl Engine {
                 continue;
             };
             match capture::capture(target.region) {
-                Ok(frame) => {
-                    let path = names.next(&target.folder, &target.name);
-                    let level = PngLevel::from_u8(self.level.load(Ordering::Relaxed));
-                    let _ = jobs.send(Job { frame, path, level });
-                }
+                Ok(frame) => self.store(frame, &target.folder, &target.name),
                 Err(e) => self.report(e),
             }
         }
@@ -119,8 +133,8 @@ impl Engine {
 
     fn encode_loop(&self, jobs: Receiver<Job>) {
         for job in jobs {
-            let result = encode_png(&job.frame, job.level).and_then(|png| {
-                write_file(&job.path, &png).map_err(|e| {
+            let result = encode(&job.frame, job.encoding).and_then(|data| {
+                write_file(&job.path, &data).map_err(|e| {
                     let dir = job.path.parent().unwrap_or(&job.path);
                     format!("Can't save to {}: {e}", dir.display())
                 })
@@ -161,7 +175,7 @@ struct NameGen {
 }
 
 impl NameGen {
-    fn next(&mut self, folder: &Path, bind: &str) -> PathBuf {
+    fn next(&mut self, folder: &Path, bind: &str, ext: &str) -> PathBuf {
         let stamp = chrono::Local::now()
             .format("%Y-%m-%d_%H-%M-%S-%3f")
             .to_string();
@@ -173,9 +187,9 @@ impl NameGen {
         }
         let prefix = sanitize(bind);
         let name = if self.seq == 0 {
-            format!("{prefix}_{stamp}.png")
+            format!("{prefix}_{stamp}.{ext}")
         } else {
-            format!("{prefix}_{stamp}_{}.png", self.seq)
+            format!("{prefix}_{stamp}_{}.{ext}", self.seq)
         };
         folder.join(name)
     }
@@ -202,9 +216,11 @@ mod tests {
     fn names_are_unique_within_a_millisecond() {
         let mut g = NameGen::default();
         let dir = Path::new("x");
-        let names: std::collections::HashSet<_> = (0..1000).map(|_| g.next(dir, "a:b")).collect();
+        let names: std::collections::HashSet<_> =
+            (0..1000).map(|_| g.next(dir, "a:b", "jpg")).collect();
         assert_eq!(names.len(), 1000);
         assert!(names.iter().all(|p| p.to_string_lossy().contains("a_b_")));
+        assert!(names.iter().all(|p| p.extension().unwrap() == "jpg"));
     }
 
     /// Needs a real screen (and Screen Recording permission on macOS):
@@ -218,7 +234,7 @@ mod tests {
             w: 1920,
             h: 1080,
         };
-        let rep = crate::bench::run(r).expect("bench");
+        let rep = crate::bench::run(r, 90).expect("bench");
         println!(
             "capture {:.2} ms for {}x{}",
             rep.capture_ms, rep.width, rep.height
@@ -238,7 +254,7 @@ mod tests {
         for row in rep.rows {
             println!(
                 "{:?}: encode {:.1} ms, write {:.1} ms, {} KB",
-                row.level,
+                row.encoding,
                 row.encode_ms,
                 row.write_ms,
                 row.bytes / 1024

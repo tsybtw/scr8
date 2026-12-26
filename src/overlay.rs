@@ -2,20 +2,33 @@
 //! child process (`scr8 --select [x,y,w,h]`) that prints the chosen region to
 //! stdout, so the main app never has to juggle full-screen window state.
 //! Windows uses the GDI picker in `overlay_win`; both follow `look`.
+//! Free-area shots (`scr8 --shoot`) write the picture itself instead.
+
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportId, WindowLevel,
 };
 
-use crate::capture;
+use crate::capture::{self, Frame, Part};
 use crate::config::Region;
-use crate::look;
+use crate::look::{self, Mouse, ShotStep};
 
 const ACCENT: Color32 = Color32::from_rgb(look::ACCENT.0, look::ACCENT.1, look::ACCENT.2);
 const HANDLE: f32 = look::HANDLE;
 
 pub fn run(initial: Option<Region>) {
+    show(initial, None);
+}
+
+/// Free-area shot: drag with the left button held, click the right one to
+/// confirm. Prints "width,height", a newline and the raw pixels.
+pub fn run_shot() {
+    show(None, Some(ShotStep::Start));
+}
+
+fn show(initial: Option<Region>, shot: Option<ShotStep>) {
     let options = eframe::NativeOptions {
         viewport: overlay_builder().with_title("scr8 — select area"),
         ..Default::default()
@@ -25,7 +38,7 @@ pub fn run(initial: Option<Region>) {
         options,
         Box::new(move |_cc| {
             crate::render::mark_started();
-            Ok(Box::new(Overlay::new(initial)))
+            Ok(Box::new(Overlay::new(initial, shot)))
         }),
     );
     // Window closed without a choice.
@@ -59,6 +72,8 @@ struct Monitor {
     /// to a surface of the old size and show up stretched and blurry.
     settled_frames: u8,
     tex: Option<TextureHandle>,
+    /// The frozen screen, kept for free-area shots.
+    frame: Option<Frame>,
     /// Where the Save/Esc buttons were last drawn, in window points.
     bar: Option<Rect>,
 }
@@ -80,11 +95,19 @@ struct Overlay {
     press: Option<Pos2>,
     /// The Save/Esc panel as last laid out.
     panel: Option<Rect>,
+    /// Set for a free-area shot, unset when editing a bind's area.
+    shot: Option<ShotStep>,
+    /// Left and right button state during a free-area shot.
+    held: [bool; 2],
+    /// When the shot was confirmed.
+    done_at: Option<Instant>,
+    /// Pictures for the instructions, in the order of `Mouse::ALL`.
+    mice: Vec<TextureHandle>,
     ready: bool,
 }
 
 impl Overlay {
-    fn new(initial: Option<Region>) -> Self {
+    fn new(initial: Option<Region>, shot: Option<ShotStep>) -> Self {
         Self {
             monitors: Vec::new(),
             sel: initial.map(|r| {
@@ -96,6 +119,10 @@ impl Overlay {
             drag: None,
             press: None,
             panel: None,
+            shot,
+            held: [false; 2],
+            done_at: None,
+            mice: Vec::new(),
             ready: false,
         }
     }
@@ -131,6 +158,19 @@ impl Overlay {
 
     fn init(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.ready = true;
+        if self.shot.is_some() {
+            let k = ctx.pixels_per_point();
+            let size = [look::MOUSE_SIZE.0, look::MOUSE_SIZE.1].map(|v| (v * k).round() as usize);
+            self.mice = Mouse::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let px = m.pixels(size[0], size[1]);
+                    let img = ColorImage::from_rgba_premultiplied(size, &px);
+                    ctx.load_texture(format!("mouse{i}"), img, TextureOptions::LINEAR)
+                })
+                .collect();
+        }
         let Some(window) = frame.winit_window() else {
             return;
         };
@@ -148,7 +188,8 @@ impl Overlay {
                 h: (size.height as f64 / scale).round() as u32,
             };
             // Our own windows aren't mapped yet, so this is a clean snapshot.
-            let tex = capture::capture(region).ok().map(|f| {
+            let frame = capture::capture(region).ok();
+            let tex = frame.as_ref().map(|f| {
                 let pixels = f
                     .bgrx
                     .as_chunks::<4>()
@@ -172,21 +213,110 @@ impl Overlay {
                 attempts: 0,
                 settled_frames: 0,
                 tex,
+                frame: frame.filter(|_| self.shot.is_some()),
                 bar: None,
             });
         }
     }
 
+    /// The selection in whole native units.
+    fn region(&self) -> Option<Region> {
+        self.sel.map(|r| Region {
+            x: r.min.x.round() as i32,
+            y: r.min.y.round() as i32,
+            w: r.width().round().max(1.0) as u32,
+            h: r.height().round().max(1.0) as u32,
+        })
+    }
+
     fn finish(&self) {
-        if let Some(r) = self.sel {
-            let r = Region {
-                x: r.min.x.round() as i32,
-                y: r.min.y.round() as i32,
-                w: r.width().round().max(1.0) as u32,
-                h: r.height().round().max(1.0) as u32,
-            };
+        if let Some(r) = self.region() {
             println!("{}", r.to_arg());
             std::process::exit(0);
+        }
+    }
+
+    /// Writes the selected part of the frozen screen to stdout and exits.
+    fn deliver(&self) -> ! {
+        use std::io::Write;
+        let parts: Vec<Part> = self
+            .monitors
+            .iter()
+            .filter_map(|m| {
+                let f = m.frame.as_ref()?;
+                Some(Part {
+                    area: Region {
+                        x: m.x as i32,
+                        y: m.y as i32,
+                        w: m.w as u32,
+                        h: m.h as u32,
+                    },
+                    width: f.width,
+                    height: f.height,
+                    bgrx: &f.bgrx,
+                })
+            })
+            .collect();
+        let written = self.region().is_some_and(|r| {
+            let f = capture::cut(&parts, r);
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{},{}", f.width, f.height)
+                .and_then(|()| out.write_all(&f.bgrx))
+                .and_then(|()| out.flush())
+                .is_ok()
+        });
+        std::process::exit(i32::from(!written));
+    }
+
+    /// One pointer event of a free-area shot; `pos` is in native units.
+    fn shot_event(&mut self, ev: &egui::Event, to_native: impl Fn(Pos2) -> Pos2) {
+        use egui::PointerButton::{Primary, Secondary};
+        match *ev {
+            egui::Event::PointerButton {
+                pos,
+                button: button @ (Primary | Secondary),
+                pressed,
+                ..
+            } => {
+                self.held[usize::from(button == Secondary)] = pressed;
+                if self.done_at.is_some() {
+                    return;
+                }
+                match (button, pressed) {
+                    (Primary, true) => self.press = Some(pos),
+                    (Primary, false) => {
+                        // Let go without confirming: start over.
+                        if self.drag.take().is_some() {
+                            self.shot = Some(ShotStep::Dropped);
+                        }
+                        self.press = None;
+                        self.sel = None;
+                    }
+                    (_, true)
+                        if self.drag.is_some()
+                            && self
+                                .sel
+                                .is_some_and(|s| s.width() >= 3.0 && s.height() >= 3.0) =>
+                    {
+                        self.shot = Some(ShotStep::Done);
+                        self.done_at = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+            }
+            egui::Event::PointerMoved(pos) if self.done_at.is_none() => {
+                if let Some(start) = self.press
+                    && self.drag.is_none()
+                    && start.distance(pos) > 4.0
+                {
+                    self.drag = Some(Drag::New(to_native(start)));
+                    self.shot = Some(ShotStep::Dragging);
+                }
+                if let Some(d) = self.drag {
+                    self.apply_drag(d, to_native(pos));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -251,6 +381,10 @@ impl Overlay {
         // in one slow frame (software rendering) still count.
         let bar = self.monitors[idx].bar;
         for ev in ui.input(|i| i.events.clone()) {
+            if self.shot.is_some() {
+                self.shot_event(&ev, to_native);
+                continue;
+            }
             match ev {
                 egui::Event::PointerButton {
                     pos,
@@ -301,7 +435,8 @@ impl Overlay {
         let pointer = ui.ctx().pointer_hover_pos();
         let local_sel = local_sel(self.sel);
         let hover_kind = pointer.and_then(|p| local_sel.map(|s| edge_hit(s, p)));
-        if resp.double_clicked()
+        if self.shot.is_none()
+            && resp.double_clicked()
             && local_sel
                 .is_some_and(|s| s.contains(resp.interact_pointer_pos().unwrap_or_default()))
         {
@@ -309,6 +444,7 @@ impl Overlay {
         }
 
         let cursor = match (self.drag, hover_kind) {
+            _ if self.shot.is_some() => CursorIcon::Crosshair,
             (Some(Drag::Move(_)), _) => CursorIcon::Grabbing,
             (Some(Drag::Resize(l, t, r, b)), _) | (None, Some(Some((l, t, r, b)))) => {
                 resize_cursor(l, t, r, b)
@@ -354,12 +490,14 @@ impl Overlay {
                 Stroke::new(look::BORDER, ACCENT),
                 StrokeKind::Outside,
             );
-            for c in [
+            let corners = [
                 s.left_top(),
                 s.right_top(),
                 s.left_bottom(),
                 s.right_bottom(),
-            ] {
+            ];
+            // A free-area shot can't be resized afterwards: no handles.
+            for c in corners.into_iter().filter(|_| self.shot.is_none()) {
                 painter.rect_filled(
                     Rect::from_center_size(c, Vec2::splat(look::HANDLE)),
                     1.0,
@@ -379,7 +517,11 @@ impl Overlay {
             draw_badge(&painter, Rect::from_min_size(at, size), galley);
 
             self.monitors[idx].bar = None;
-            if self.drag.is_none() && screen.intersects(s) {
+            if let Some(step) = self.shot {
+                if screen.intersects(s) {
+                    self.draw_card(&painter, step, |size| below(screen, s, size));
+                }
+            } else if self.drag.is_none() && screen.intersects(s) {
                 match self.buttons(ui, screen, s) {
                     Some(true) => self.finish(),
                     Some(false) => std::process::exit(1),
@@ -387,6 +529,13 @@ impl Overlay {
                 }
                 self.monitors[idx].bar = self.panel;
             }
+        } else if let Some(step) = self.shot {
+            self.draw_card(&painter, step, |size| {
+                Pos2::new(
+                    screen.center().x - size.x / 2.0,
+                    screen.min.y + look::HINT_TOP,
+                )
+            });
         } else {
             let galley = badge_galley(&painter, look::HINT);
             let size = galley.size() + 2.0 * Vec2::from(look::BADGE_PAD);
@@ -401,10 +550,85 @@ impl Overlay {
         if esc {
             std::process::exit(1);
         }
-        if enter {
+        if let Some(at) = self.done_at {
+            // The app below shouldn't get the button releases. The time
+            // limit is for a release that never reaches these windows.
+            if self.held == [false; 2] || at.elapsed() > Duration::from_secs(3) {
+                self.deliver();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        if enter && self.shot.is_none() {
             self.finish();
         }
     }
+
+    /// Instructions of a free-area shot; `place` gets the size and returns
+    /// the top-left corner.
+    fn draw_card(&self, painter: &egui::Painter, step: ShotStep, place: impl FnOnce(Vec2) -> Pos2) {
+        let rows: Vec<_> = look::shot_card(step)
+            .iter()
+            .map(|row| {
+                let font = FontId::proportional(look::BADGE_FONT);
+                let galley = painter.layout_no_wrap(row.text.to_owned(), font, color(row.color));
+                let h = match row.mouse {
+                    Some(_) => galley.size().y.max(look::MOUSE_SIZE.1),
+                    None => galley.size().y,
+                };
+                (row.mouse, galley, h)
+            })
+            .collect();
+        let indent = if rows.iter().any(|r| r.0.is_some()) {
+            look::MOUSE_SIZE.0 + look::MOUSE_GAP
+        } else {
+            0.0
+        };
+        let pad = Vec2::from(look::CARD_PAD);
+        let text_w = rows.iter().map(|r| r.1.size().x).fold(0.0, f32::max);
+        let rows_h: f32 = rows.iter().map(|r| r.2).sum();
+        let gaps = (rows.len() as f32 - 1.0) * look::CARD_ROW_GAP;
+        let size = Vec2::new(indent + text_w, rows_h + gaps) + 2.0 * pad;
+        let rect = Rect::from_min_size(place(size), size);
+        painter.rect_filled(
+            rect,
+            look::CARD_RADIUS,
+            Color32::from_black_alpha(look::CARD_ALPHA),
+        );
+        let mut at = rect.min + pad;
+        for (mouse, galley, h) in rows {
+            if let Some(tex) = mouse
+                .and_then(|m| Mouse::ALL.iter().position(|&a| a == m))
+                .and_then(|i| self.mice.get(i))
+            {
+                let size = Vec2::from(look::MOUSE_SIZE);
+                painter.image(
+                    tex.id(),
+                    Rect::from_min_size(at + Vec2::new(0.0, (h - size.y) / 2.0), size),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            let top = (h - galley.size().y) / 2.0;
+            painter.galley(at + Vec2::new(indent, top), galley, Color32::WHITE);
+            at.y += h + look::CARD_ROW_GAP;
+        }
+    }
+}
+
+/// Top-left corner for something of `size` right below the selection, or
+/// inside it at the bottom of the screen.
+fn below(screen: Rect, s: Rect, size: Vec2) -> Pos2 {
+    let y = if s.max.y + look::PANEL_GAP + size.y <= screen.max.y {
+        s.max.y + look::PANEL_GAP
+    } else {
+        s.max.y.min(screen.max.y) - look::PANEL_GAP - size.y
+    };
+    let right = s
+        .max
+        .x
+        .min(screen.max.x - look::PANEL_GAP)
+        .max(screen.min.x + size.x + look::PANEL_GAP);
+    Pos2::new(right - size.x, y)
 }
 
 impl Overlay {
@@ -569,17 +793,7 @@ impl Overlay {
             2.0 * look::PANEL_PAD + save_w + look::BUTTON_GAP + cancel_w,
             2.0 * look::PANEL_PAD + btn_h,
         );
-        let y = if s.max.y + look::PANEL_GAP + panel_size.y <= screen.max.y {
-            s.max.y + look::PANEL_GAP
-        } else {
-            s.max.y - look::PANEL_GAP - panel_size.y
-        };
-        let right = s
-            .max
-            .x
-            .min(screen.max.x - look::PANEL_GAP)
-            .max(screen.min.x + panel_size.x + look::PANEL_GAP);
-        let panel = Rect::from_min_size(Pos2::new(right - panel_size.x, y), panel_size);
+        let panel = Rect::from_min_size(below(screen, s, panel_size), panel_size);
         self.panel = Some(panel);
 
         // Soft drop shadow, then border and fill.

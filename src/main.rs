@@ -40,6 +40,12 @@ fn main() {
         }
         return;
     }
+    #[cfg(not(windows))]
+    if args.first().map(String::as_str) == Some("--shoot") {
+        // Free-area shot: writes the picture to stdout (see `picker`).
+        overlay::run_shot();
+        return;
+    }
     if args.first().map(String::as_str) == Some("--write-icon") {
         // Used by the macOS bundle script to build the .icns.
         let (Some(size), Some(path)) = (args.get(1).and_then(|s| s.parse().ok()), args.get(2))

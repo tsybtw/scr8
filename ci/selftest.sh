@@ -8,7 +8,7 @@ DATA="$(mktemp -d)"
 SHOTS="$DATA/shots"
 mkdir -p "$SHOTS" "$OUT"
 cat > "$DATA/config.json" <<JSON
-{"binds":[{"id":1,"name":"CI","hotkey":{"ctrl":true,"alt":true,"shift":false,"meta":false,"key":"F9"},"region":{"x":0,"y":0,"w":600,"h":30},"folder":"$SHOTS","enabled":true}],"png_level":"Fast","autostart":false,"keep_settings_open":true,"next_id":1}
+{"binds":[{"id":1,"name":"CI","hotkey":{"ctrl":true,"alt":true,"shift":false,"meta":false,"key":"F9"},"region":{"x":0,"y":0,"w":600,"h":30},"folder":"$SHOTS","enabled":true},{"id":2,"name":"Free","kind":"Free","hotkey":{"ctrl":true,"alt":true,"shift":false,"meta":false,"key":"F10"},"folder":"$SHOTS","enabled":true}],"png_level":"Fast","autostart":false,"keep_settings_open":true,"next_id":2}
 JSON
 
 # Screen Recording permission for scr8 (CI machines run with SIP off).

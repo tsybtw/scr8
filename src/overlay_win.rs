@@ -17,20 +17,47 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::capture;
+use crate::capture::{self, Frame, Part};
 use crate::config::Region;
-use crate::look::{self, Rgb};
+use crate::look::{self, Mouse, Rgb, ShotStep};
 
 /// Pointer travel (in points) before a press becomes a drag.
 const DRAG_START: f32 = 4.0;
+/// Smallest selection side, in pixels.
+const MIN_SIDE: i32 = 3;
 
 /// Shows the picker on every monitor and blocks until the user saves
 /// (returns the area in physical pixels) or cancels.
 pub fn pick(initial: Option<Region>) -> Option<Region> {
+    run(initial, None)?.result.flatten()
+}
+
+/// Free-area shot: the user drags with the left button held and clicks the
+/// right one to confirm; letting go of the left one starts over. Returns
+/// that part of the screen as it was when this was called.
+pub fn shoot() -> Option<Frame> {
+    let mut picker = run(None, Some(ShotStep::Start))?;
+    let sel = picker.result.flatten()?;
+    let parts: Vec<Part> = picker
+        .mons
+        .iter_mut()
+        .map(|m| Part {
+            area: m.region(),
+            width: m.bright.w as u32,
+            height: m.bright.h as u32,
+            bgrx: m.bright.pixels(),
+        })
+        .collect();
+    Some(capture::cut(&parts, sel))
+}
+
+/// Shows the windows until the user is done; they're gone on return.
+fn run(initial: Option<Region>, shot: Option<ShotStep>) -> Option<Picker> {
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     register_fonts();
     register_class();
@@ -55,6 +82,7 @@ pub fn pick(initial: Option<Region>) -> Option<Region> {
             press: None,
             press_button: None,
             hover: None,
+            shot,
             result: None,
         })
     });
@@ -116,7 +144,7 @@ pub fn pick(initial: Option<Region>) -> Option<Region> {
             unsafe { DestroyWindow(m.hwnd) };
         }
     }
-    picker.result.flatten()
+    Some(picker)
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +194,14 @@ impl Rc {
     }
     fn from_points(a: (i32, i32), b: (i32, i32)) -> Self {
         Self::new(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+    }
+    fn to_region(self) -> Region {
+        Region {
+            x: self.l,
+            y: self.t,
+            w: self.w().max(1) as u32,
+            h: self.h().max(1) as u32,
+        }
     }
     fn to_win(self) -> RECT {
         RECT {
@@ -320,6 +356,31 @@ fn fill_round(dc: HDC, r: Rc, radius: f32, c: Rgb, alpha: u8) {
             px[i + 3] = a as u8;
         }
     }
+    blend_over(dc, r, &d);
+}
+
+fn draw_mouse(dc: HDC, r: Rc, mouse: Mouse) {
+    if r.is_empty() {
+        return;
+    }
+    let Some(mut d) = Dib::new(r.w(), r.h()) else {
+        return;
+    };
+    let rgba = mouse.pixels(r.w() as usize, r.h() as usize);
+    for (d, s) in d
+        .pixels()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0)
+    {
+        *d = [s[2], s[1], s[0], s[3]];
+    }
+    blend_over(dc, r, &d);
+}
+
+/// Blends a premultiplied picture of the size of `r` over what's there.
+fn blend_over(dc: HDC, r: Rc, d: &Dib) {
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -495,13 +556,7 @@ struct Mon {
 
 impl Mon {
     fn new(area: Rc) -> Option<Self> {
-        let region = Region {
-            x: area.l,
-            y: area.t,
-            w: area.w() as u32,
-            h: area.h() as u32,
-        };
-        let frame = capture::capture_gdi(region).ok()?;
+        let frame = capture::capture_gdi(area.to_region()).ok()?;
         let (w, h) = (frame.width as i32, frame.height as i32);
         let mut bright = Dib::new(w, h)?;
         let mut dim = Dib::new(w, h)?;
@@ -539,6 +594,61 @@ impl Mon {
     fn size(&self) -> Rc {
         Rc::new(0, 0, self.area.w(), self.area.h())
     }
+
+    fn region(&self) -> Region {
+        self.area.to_region()
+    }
+
+    /// Size of the free-area shot card, and where its text column starts.
+    fn card_size(&self, step: ShotStep) -> (i32, i32, i32) {
+        let rows = look::shot_card(step);
+        let indent = if rows.iter().any(|r| r.mouse.is_some()) {
+            self.px(look::MOUSE_SIZE.0) + self.px(look::MOUSE_GAP)
+        } else {
+            0
+        };
+        let f = &self.badge;
+        let text_w = rows
+            .iter()
+            .map(|r| f.width(self.back.dc, f.text, r.text))
+            .max()
+            .unwrap_or(0);
+        let rows_h: i32 = rows.iter().map(|r| self.card_row_height(r)).sum();
+        let gaps = (rows.len() as i32 - 1) * self.px(look::CARD_ROW_GAP);
+        let (px, py) = (self.px(look::CARD_PAD.0), self.px(look::CARD_PAD.1));
+        (
+            2 * px + indent + text_w,
+            2 * py + rows_h + gaps,
+            px + indent,
+        )
+    }
+
+    fn card_row_height(&self, row: &look::CardRow) -> i32 {
+        match row.mouse {
+            Some(_) => self.badge.height.max(self.px(look::MOUSE_SIZE.1)),
+            None => self.badge.height,
+        }
+    }
+
+    fn draw_card(&self, r: Rc, step: ShotStep) {
+        let dc = self.back.dc;
+        let radius = self.px(look::CARD_RADIUS) as f32;
+        fill_round(dc, r, radius, (0, 0, 0), look::CARD_ALPHA);
+        let (_, _, text_x) = self.card_size(step);
+        let (mw, mh) = (self.px(look::MOUSE_SIZE.0), self.px(look::MOUSE_SIZE.1));
+        let mut y = r.t + self.px(look::CARD_PAD.1);
+        for row in look::shot_card(step) {
+            let h = self.card_row_height(row);
+            if let Some(mouse) = row.mouse {
+                let x = r.l + self.px(look::CARD_PAD.0);
+                draw_mouse(dc, Rc::sized(x, y + (h - mh) / 2, mw, mh), mouse);
+            }
+            let top = y + (h - self.badge.height) / 2;
+            self.badge
+                .draw_run(dc, r.l + text_x, top, "", row.text, row.color);
+            y += h + self.px(look::CARD_ROW_GAP);
+        }
+    }
 }
 
 /// Where the decorations of the current selection go on one monitor.
@@ -549,6 +659,8 @@ struct Layout {
     save: Rc,
     cancel: Rc,
     hint: Option<Rc>,
+    /// Instructions of a free-area shot.
+    card: Option<(Rc, ShotStep)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +675,8 @@ struct Picker {
     press: Option<(i32, i32)>,
     press_button: Option<Button>,
     hover: Option<Button>,
+    /// Set for a free-area shot, unset when editing a bind's area.
+    shot: Option<ShotStep>,
     /// Set when done: `Some(None)` means cancelled.
     result: Option<Option<Region>>,
 }
@@ -584,6 +698,34 @@ pub fn cancel() {
     }
 }
 
+/// Pretend mouse input, in client pixels of the first monitor's window.
+#[cfg(feature = "selftest")]
+#[derive(Clone, Copy)]
+pub enum TestInput {
+    LeftDown(i16, i16),
+    /// A move with the left button held.
+    Drag(i16, i16),
+    LeftUp(i16, i16),
+    RightDown(i16, i16),
+}
+
+#[cfg(feature = "selftest")]
+pub fn send_test_input(inputs: &[TestInput]) {
+    let Some(&hwnd) = OPEN.lock().unwrap().first() else {
+        return;
+    };
+    for &input in inputs {
+        let (msg, keys, x, y) = match input {
+            TestInput::LeftDown(x, y) => (WM_LBUTTONDOWN, LEFT_DOWN, x, y),
+            TestInput::Drag(x, y) => (WM_MOUSEMOVE, LEFT_DOWN, x, y),
+            TestInput::LeftUp(x, y) => (WM_LBUTTONUP, 0, x, y),
+            TestInput::RightDown(x, y) => (WM_RBUTTONDOWN, LEFT_DOWN, x, y),
+        };
+        let at = (y as u16 as LPARAM) << 16 | x as u16 as LPARAM;
+        unsafe { PostMessageW(hwnd as HWND, msg, keys, at) };
+    }
+}
+
 impl Picker {
     fn layout(&self, i: usize) -> Layout {
         let m = &self.mons[i];
@@ -600,6 +742,7 @@ impl Picker {
             save: Rc::new(0, 0, 0, 0),
             cancel: Rc::new(0, 0, 0, 0),
             hint: None,
+            card: None,
         };
         let (bpx, bpy) = (m.px(look::BADGE_PAD.0), m.px(look::BADGE_PAD.1));
         match (sel, self.sel) {
@@ -615,7 +758,21 @@ impl Picker {
                 };
                 out.badge = Some((badge, text));
 
-                if self.drag.is_none() {
+                // Below the selection, or inside it at the screen's bottom.
+                let below = |w: i32, h: i32| {
+                    let gap = m.px(look::PANEL_GAP);
+                    let y = if s.b + gap + h <= screen.b {
+                        s.b + gap
+                    } else {
+                        s.b.min(screen.b) - gap - h
+                    };
+                    let right = s.r.min(screen.r - gap).max(w + gap);
+                    Rc::sized(right - w, y, w, h)
+                };
+                if let Some(step) = self.shot {
+                    let (w, h, _) = m.card_size(step);
+                    out.card = Some((below(w, h), step));
+                } else if self.drag.is_none() {
                     let (px_, py_) = (m.px(look::BUTTON_PAD.0), m.px(look::BUTTON_PAD.1));
                     let f = &m.button;
                     let save_w = f.run_width(dc, look::SAVE_ICON, look::SAVE_LABEL) + 2 * px_;
@@ -625,18 +782,17 @@ impl Picker {
                     let bgap = m.px(look::BUTTON_GAP);
                     let pw = 2 * pad + save_w + bgap + cancel_w;
                     let ph = 2 * pad + btn_h;
-                    let gap = m.px(look::PANEL_GAP);
-                    let y = if s.b + gap + ph <= screen.b {
-                        s.b + gap
-                    } else {
-                        s.b - gap - ph
-                    };
-                    let right = s.r.min(screen.r - gap).max(pw + gap);
-                    let panel = Rc::sized(right - pw, y, pw, ph);
+                    let panel = below(pw, ph);
                     out.save = Rc::sized(panel.l + pad, panel.t + pad, save_w, btn_h);
                     out.cancel = Rc::sized(out.save.r + bgap, panel.t + pad, cancel_w, btn_h);
                     out.panel = Some(panel);
                 }
+            }
+            _ if self.sel.is_none() && self.shot.is_some() => {
+                let step = self.shot.unwrap_or(ShotStep::Start);
+                let (w, h, _) = m.card_size(step);
+                let r = Rc::sized((screen.w() - w) / 2, m.px(look::HINT_TOP), w, h);
+                out.card = Some((r, step));
             }
             _ if self.sel.is_none() => {
                 let w = m.badge.width(dc, m.badge.text, look::HINT) + 2 * bpx;
@@ -670,6 +826,9 @@ impl Picker {
         }
         if let Some(h) = l.hint {
             v.push(h.expand(1));
+        }
+        if let Some((c, _)) = l.card {
+            v.push(c.expand(1));
         }
         v
     }
@@ -752,7 +911,9 @@ impl Picker {
                 ));
             }
             let hs = m.px(look::HANDLE);
-            for (x, y) in [(s.l, s.t), (s.r, s.t), (s.l, s.b), (s.r, s.b)] {
+            let corners = [(s.l, s.t), (s.r, s.t), (s.l, s.b), (s.r, s.b)];
+            // A free-area shot can't be resized afterwards: no handles.
+            for (x, y) in corners.into_iter().filter(|_| self.shot.is_none()) {
                 fill_round(
                     dc,
                     Rc::sized(x - hs / 2, y - hs / 2, hs, hs),
@@ -767,6 +928,9 @@ impl Picker {
         }
         if let Some(h) = l.hint {
             self.draw_badge(m, h, look::HINT);
+        }
+        if let Some((r, step)) = l.card {
+            m.draw_card(r, step);
         }
         if let Some(p) = l.panel {
             let r = m.px(look::PANEL_RADIUS) as f32;
@@ -877,20 +1041,41 @@ impl Picker {
     }
 
     fn finish(&mut self, save: bool) {
-        if save && self.sel.is_none() {
+        if self.result.is_some() || (save && self.sel.is_none()) {
             return;
         }
-        self.result = Some(if save {
-            self.sel.map(|s| Region {
-                x: s.l,
-                y: s.t,
-                w: s.w().max(1) as u32,
-                h: s.h().max(1) as u32,
-            })
-        } else {
-            None
+        self.result = Some(self.sel.filter(|_| save).map(Rc::to_region));
+        if self.shot.is_none() {
+            unsafe { PostQuitMessage(0) };
+            return;
+        }
+        // The buttons are usually still down here. Stay until they're up, or
+        // the app below would get the releases and open its context menu.
+        if save {
+            self.update(|p| p.shot = Some(ShotStep::Done));
+        }
+        self.close_when_released();
+        // In case a release never reaches these windows.
+        unsafe { SetTimer(self.mons[0].hwnd, RELEASE_TIMER, 30, None) };
+    }
+
+    /// Leaves a finished free-area shot once no mouse button is down.
+    fn close_when_released(&self) {
+        let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+        if self.result.is_some() && !down(VK_LBUTTON) && !down(VK_RBUTTON) {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    /// The left button was let go during a free-area shot: start over.
+    fn drop_selection(&mut self) {
+        self.update(|p| {
+            if p.drag.take().is_some() {
+                p.shot = Some(ShotStep::Dropped);
+            }
+            p.sel = None;
+            p.press = None;
         });
-        unsafe { PostQuitMessage(0) };
     }
 
     fn mon_of(&self, hwnd: HWND) -> Option<usize> {
@@ -900,6 +1085,9 @@ impl Picker {
     fn cursor(&self, i: usize, gx: i32, gy: i32) -> *const u16 {
         let m = &self.mons[i];
         let (lx, ly) = (gx - m.area.l, gy - m.area.t);
+        if self.shot.is_some() {
+            return IDC_CROSS;
+        }
         if self.press_button.is_some() || self.button_at(i, lx, ly).is_some() {
             return IDC_ARROW;
         }
@@ -928,6 +1116,9 @@ impl Picker {
 // Window
 
 const CLASS: &str = "scr8-picker";
+const RELEASE_TIMER: usize = 1;
+/// "Left button is down" flag of mouse messages (MK_LBUTTON).
+const LEFT_DOWN: WPARAM = 0x0001;
 
 fn register_class() {
     static ONCE: Once = Once::new();
@@ -1043,10 +1234,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
                 Some(1)
             }
+            // A finished free-area shot only waits for the buttons.
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_TIMER if p.shot.is_some() && p.result.is_some() => {
+                p.close_when_released();
+                Some(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
+                if p.shot.is_some() && p.result.is_some() =>
+            {
+                Some(0)
+            }
+            WM_LBUTTONUP if p.shot.is_some() => {
+                unsafe { ReleaseCapture() };
+                p.drop_selection();
+                Some(0)
+            }
+            // The release went elsewhere (e.g. the lock screen came up).
+            WM_MOUSEMOVE if p.shot.is_some() && p.press.is_some() && wparam & LEFT_DOWN == 0 => {
+                p.drop_selection();
+                Some(0)
+            }
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if p.shot.is_some() => {
+                if p.drag.is_some()
+                    && p.sel
+                        .is_some_and(|s| s.w() >= MIN_SIDE && s.h() >= MIN_SIDE)
+                {
+                    p.finish(true);
+                }
+                Some(0)
+            }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (gx, gy) = global(lparam);
                 let (lx, ly) = point(lparam);
-                if msg == WM_LBUTTONDBLCLK && p.sel.is_some_and(|s| s.contains(gx, gy)) {
+                if msg == WM_LBUTTONDBLCLK
+                    && p.shot.is_none()
+                    && p.sel.is_some_and(|s| s.contains(gx, gy))
+                {
                     p.finish(true);
                     return Some(0);
                 }
@@ -1089,6 +1312,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 }
                                 _ => Drag::New((sx, sy)),
                             });
+                            if p.shot.is_some() {
+                                p.shot = Some(ShotStep::Dragging);
+                            }
                         }
                         if let Some(d) = p.drag {
                             p.apply_drag(d, gx, gy);
@@ -1112,7 +1338,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 p.update(|p| {
                     if let Some(d) = p.drag.take() {
                         p.apply_drag(d, gx, gy);
-                        if p.sel.is_some_and(|s| s.w() < 3 || s.h() < 3) {
+                        if p.sel.is_some_and(|s| s.w() < MIN_SIDE || s.h() < MIN_SIDE) {
                             p.sel = None;
                         }
                     }
@@ -1122,7 +1348,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_KEYDOWN => {
                 match wparam as u16 {
-                    VK_RETURN => p.finish(true),
+                    VK_RETURN if p.shot.is_none() => p.finish(true),
                     VK_ESCAPE => p.finish(false),
                     _ => {}
                 }
