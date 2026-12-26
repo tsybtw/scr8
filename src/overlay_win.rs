@@ -17,14 +17,15 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
-    VK_RETURN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::{self, Frame, Part};
-use crate::config::Region;
-use crate::look::{self, Mouse, Rgb, ShotStep};
+use crate::config::{Config, Region};
+use crate::controls::{self, Control, Controls, Trigger};
+use crate::look::{self, Rgb};
 
 /// Pointer travel (in points) before a press becomes a drag.
 const DRAG_START: f32 = 4.0;
@@ -34,14 +35,15 @@ const MIN_SIDE: i32 = 3;
 /// Shows the picker on every monitor and blocks until the user saves
 /// (returns the area in physical pixels) or cancels.
 pub fn pick(initial: Option<Region>) -> Option<Region> {
-    run(initial, None)?.result.flatten()
+    run(initial, false)?.result.flatten()
 }
 
 /// Free-area shot: the user drags with the left button held and clicks the
-/// right one to confirm; letting go of the left one starts over. Returns
-/// that part of the screen as it was when this was called.
+/// right one to confirm (or whatever they chose instead, see [`Controls`]);
+/// letting go of the left one starts over. Returns that part of the screen
+/// as it was when this was called.
 pub fn shoot() -> Option<Frame> {
-    let mut picker = run(None, Some(ShotStep::Start))?;
+    let mut picker = run(None, true)?;
     let sel = picker.result.flatten()?;
     let parts: Vec<Part> = picker
         .mons
@@ -57,7 +59,7 @@ pub fn shoot() -> Option<Frame> {
 }
 
 /// Shows the windows until the user is done; they're gone on return.
-fn run(initial: Option<Region>, shot: Option<ShotStep>) -> Option<Picker> {
+fn run(initial: Option<Region>, shot: bool) -> Option<Picker> {
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     register_fonts();
     register_class();
@@ -83,6 +85,8 @@ fn run(initial: Option<Region>, shot: Option<ShotStep>) -> Option<Picker> {
             press_button: None,
             hover: None,
             shot,
+            controls: Config::load().controls,
+            keys_down: Vec::new(),
             result: None,
         })
     });
@@ -356,31 +360,6 @@ fn fill_round(dc: HDC, r: Rc, radius: f32, c: Rgb, alpha: u8) {
             px[i + 3] = a as u8;
         }
     }
-    blend_over(dc, r, &d);
-}
-
-fn draw_mouse(dc: HDC, r: Rc, mouse: Mouse) {
-    if r.is_empty() {
-        return;
-    }
-    let Some(mut d) = Dib::new(r.w(), r.h()) else {
-        return;
-    };
-    let rgba = mouse.pixels(r.w() as usize, r.h() as usize);
-    for (d, s) in d
-        .pixels()
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(rgba.as_chunks::<4>().0)
-    {
-        *d = [s[2], s[1], s[0], s[3]];
-    }
-    blend_over(dc, r, &d);
-}
-
-/// Blends a premultiplied picture of the size of `r` over what's there.
-fn blend_over(dc: HDC, r: Rc, d: &Dib) {
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -598,57 +577,6 @@ impl Mon {
     fn region(&self) -> Region {
         self.area.to_region()
     }
-
-    /// Size of the free-area shot card, and where its text column starts.
-    fn card_size(&self, step: ShotStep) -> (i32, i32, i32) {
-        let rows = look::shot_card(step);
-        let indent = if rows.iter().any(|r| r.mouse.is_some()) {
-            self.px(look::MOUSE_SIZE.0) + self.px(look::MOUSE_GAP)
-        } else {
-            0
-        };
-        let f = &self.badge;
-        let text_w = rows
-            .iter()
-            .map(|r| f.width(self.back.dc, f.text, r.text))
-            .max()
-            .unwrap_or(0);
-        let rows_h: i32 = rows.iter().map(|r| self.card_row_height(r)).sum();
-        let gaps = (rows.len() as i32 - 1) * self.px(look::CARD_ROW_GAP);
-        let (px, py) = (self.px(look::CARD_PAD.0), self.px(look::CARD_PAD.1));
-        (
-            2 * px + indent + text_w,
-            2 * py + rows_h + gaps,
-            px + indent,
-        )
-    }
-
-    fn card_row_height(&self, row: &look::CardRow) -> i32 {
-        match row.mouse {
-            Some(_) => self.badge.height.max(self.px(look::MOUSE_SIZE.1)),
-            None => self.badge.height,
-        }
-    }
-
-    fn draw_card(&self, r: Rc, step: ShotStep) {
-        let dc = self.back.dc;
-        let radius = self.px(look::CARD_RADIUS) as f32;
-        fill_round(dc, r, radius, (0, 0, 0), look::CARD_ALPHA);
-        let (_, _, text_x) = self.card_size(step);
-        let (mw, mh) = (self.px(look::MOUSE_SIZE.0), self.px(look::MOUSE_SIZE.1));
-        let mut y = r.t + self.px(look::CARD_PAD.1);
-        for row in look::shot_card(step) {
-            let h = self.card_row_height(row);
-            if let Some(mouse) = row.mouse {
-                let x = r.l + self.px(look::CARD_PAD.0);
-                draw_mouse(dc, Rc::sized(x, y + (h - mh) / 2, mw, mh), mouse);
-            }
-            let top = y + (h - self.badge.height) / 2;
-            self.badge
-                .draw_run(dc, r.l + text_x, top, "", row.text, row.color);
-            y += h + self.px(look::CARD_ROW_GAP);
-        }
-    }
 }
 
 /// Where the decorations of the current selection go on one monitor.
@@ -658,9 +586,6 @@ struct Layout {
     panel: Option<Rc>,
     save: Rc,
     cancel: Rc,
-    hint: Option<Rc>,
-    /// Instructions of a free-area shot.
-    card: Option<(Rc, ShotStep)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -675,8 +600,11 @@ struct Picker {
     press: Option<(i32, i32)>,
     press_button: Option<Button>,
     hover: Option<Button>,
-    /// Set for a free-area shot, unset when editing a bind's area.
-    shot: Option<ShotStep>,
+    /// A free-area shot, rather than editing a bind's area.
+    shot: bool,
+    controls: Controls,
+    /// Virtual codes of the keys that were pressed here to do something.
+    keys_down: Vec<u16>,
     /// Set when done: `Some(None)` means cancelled.
     result: Option<Option<Region>>,
 }
@@ -714,12 +642,13 @@ pub fn send_test_input(inputs: &[TestInput]) {
     let Some(&hwnd) = OPEN.lock().unwrap().first() else {
         return;
     };
+    let left = held_flag(controls::Button::Left);
     for &input in inputs {
         let (msg, keys, x, y) = match input {
-            TestInput::LeftDown(x, y) => (WM_LBUTTONDOWN, LEFT_DOWN, x, y),
-            TestInput::Drag(x, y) => (WM_MOUSEMOVE, LEFT_DOWN, x, y),
+            TestInput::LeftDown(x, y) => (WM_LBUTTONDOWN, left, x, y),
+            TestInput::Drag(x, y) => (WM_MOUSEMOVE, left, x, y),
             TestInput::LeftUp(x, y) => (WM_LBUTTONUP, 0, x, y),
-            TestInput::RightDown(x, y) => (WM_RBUTTONDOWN, LEFT_DOWN, x, y),
+            TestInput::RightDown(x, y) => (WM_RBUTTONDOWN, left, x, y),
         };
         let at = (y as u16 as LPARAM) << 16 | x as u16 as LPARAM;
         unsafe { PostMessageW(hwnd as HWND, msg, keys, at) };
@@ -741,65 +670,43 @@ impl Picker {
             panel: None,
             save: Rc::new(0, 0, 0, 0),
             cancel: Rc::new(0, 0, 0, 0),
-            hint: None,
-            card: None,
         };
         let (bpx, bpy) = (m.px(look::BADGE_PAD.0), m.px(look::BADGE_PAD.1));
-        match (sel, self.sel) {
-            (Some(s), Some(global)) => {
-                let text = format!("{} × {}", global.w(), global.h());
-                let bw = m.badge.width(dc, m.badge.text, &text) + 2 * bpx;
-                let bh = m.badge.height + 2 * bpy;
-                let gap = m.px(look::BADGE_GAP);
-                let badge = if s.t - gap - bh >= 0 {
-                    Rc::sized(s.l, s.t - gap - bh, bw, bh)
-                } else {
-                    Rc::sized(s.l + gap, s.t + gap, bw, bh)
-                };
-                out.badge = Some((badge, text));
+        if let (Some(s), Some(global)) = (sel, self.sel) {
+            let text = format!("{} × {}", global.w(), global.h());
+            let bw = m.badge.width(dc, m.badge.text, &text) + 2 * bpx;
+            let bh = m.badge.height + 2 * bpy;
+            let gap = m.px(look::BADGE_GAP);
+            let badge = if s.t - gap - bh >= 0 {
+                Rc::sized(s.l, s.t - gap - bh, bw, bh)
+            } else {
+                Rc::sized(s.l + gap, s.t + gap, bw, bh)
+            };
+            out.badge = Some((badge, text));
 
+            if !self.shot && self.drag.is_none() {
+                let (px_, py_) = (m.px(look::BUTTON_PAD.0), m.px(look::BUTTON_PAD.1));
+                let f = &m.button;
+                let save_w = f.run_width(dc, look::SAVE_ICON, look::SAVE_LABEL) + 2 * px_;
+                let cancel_w = f.run_width(dc, look::CANCEL_ICON, look::CANCEL_LABEL) + 2 * px_;
+                let btn_h = f.height + 2 * py_;
+                let pad = m.px(look::PANEL_PAD);
+                let bgap = m.px(look::BUTTON_GAP);
+                let pw = 2 * pad + save_w + bgap + cancel_w;
+                let ph = 2 * pad + btn_h;
                 // Below the selection, or inside it at the screen's bottom.
-                let below = |w: i32, h: i32| {
-                    let gap = m.px(look::PANEL_GAP);
-                    let y = if s.b + gap + h <= screen.b {
-                        s.b + gap
-                    } else {
-                        s.b.min(screen.b) - gap - h
-                    };
-                    let right = s.r.min(screen.r - gap).max(w + gap);
-                    Rc::sized(right - w, y, w, h)
+                let gap = m.px(look::PANEL_GAP);
+                let y = if s.b + gap + ph <= screen.b {
+                    s.b + gap
+                } else {
+                    s.b.min(screen.b) - gap - ph
                 };
-                if let Some(step) = self.shot {
-                    let (w, h, _) = m.card_size(step);
-                    out.card = Some((below(w, h), step));
-                } else if self.drag.is_none() {
-                    let (px_, py_) = (m.px(look::BUTTON_PAD.0), m.px(look::BUTTON_PAD.1));
-                    let f = &m.button;
-                    let save_w = f.run_width(dc, look::SAVE_ICON, look::SAVE_LABEL) + 2 * px_;
-                    let cancel_w = f.run_width(dc, look::CANCEL_ICON, look::CANCEL_LABEL) + 2 * px_;
-                    let btn_h = f.height + 2 * py_;
-                    let pad = m.px(look::PANEL_PAD);
-                    let bgap = m.px(look::BUTTON_GAP);
-                    let pw = 2 * pad + save_w + bgap + cancel_w;
-                    let ph = 2 * pad + btn_h;
-                    let panel = below(pw, ph);
-                    out.save = Rc::sized(panel.l + pad, panel.t + pad, save_w, btn_h);
-                    out.cancel = Rc::sized(out.save.r + bgap, panel.t + pad, cancel_w, btn_h);
-                    out.panel = Some(panel);
-                }
+                let right = s.r.min(screen.r - gap).max(pw + gap);
+                let panel = Rc::sized(right - pw, y, pw, ph);
+                out.save = Rc::sized(panel.l + pad, panel.t + pad, save_w, btn_h);
+                out.cancel = Rc::sized(out.save.r + bgap, panel.t + pad, cancel_w, btn_h);
+                out.panel = Some(panel);
             }
-            _ if self.sel.is_none() && self.shot.is_some() => {
-                let step = self.shot.unwrap_or(ShotStep::Start);
-                let (w, h, _) = m.card_size(step);
-                let r = Rc::sized((screen.w() - w) / 2, m.px(look::HINT_TOP), w, h);
-                out.card = Some((r, step));
-            }
-            _ if self.sel.is_none() => {
-                let w = m.badge.width(dc, m.badge.text, look::HINT) + 2 * bpx;
-                let h = m.badge.height + 2 * bpy;
-                out.hint = Some(Rc::sized((screen.w() - w) / 2, m.px(look::HINT_TOP), w, h));
-            }
-            _ => {}
         }
         out
     }
@@ -823,12 +730,6 @@ impl Picker {
         if let Some(p) = l.panel {
             // Includes the drop shadow.
             v.push(Rc::new(p.l - 2, p.t - 2, p.r + m.px(8.0), p.b + m.px(10.0)));
-        }
-        if let Some(h) = l.hint {
-            v.push(h.expand(1));
-        }
-        if let Some((c, _)) = l.card {
-            v.push(c.expand(1));
         }
         v
     }
@@ -913,7 +814,7 @@ impl Picker {
             let hs = m.px(look::HANDLE);
             let corners = [(s.l, s.t), (s.r, s.t), (s.l, s.b), (s.r, s.b)];
             // A free-area shot can't be resized afterwards: no handles.
-            for (x, y) in corners.into_iter().filter(|_| self.shot.is_none()) {
+            for (x, y) in corners.into_iter().filter(|_| !self.shot) {
                 fill_round(
                     dc,
                     Rc::sized(x - hs / 2, y - hs / 2, hs, hs),
@@ -925,12 +826,6 @@ impl Picker {
         }
         if let Some((b, text)) = &l.badge {
             self.draw_badge(m, *b, text);
-        }
-        if let Some(h) = l.hint {
-            self.draw_badge(m, h, look::HINT);
-        }
-        if let Some((r, step)) = l.card {
-            m.draw_card(r, step);
         }
         if let Some(p) = l.panel {
             let r = m.px(look::PANEL_RADIUS) as f32;
@@ -1041,40 +936,78 @@ impl Picker {
     }
 
     fn finish(&mut self, save: bool) {
-        if self.result.is_some() || (save && self.sel.is_none()) {
+        if self.result.is_some() || (save && !self.can_save()) {
             return;
         }
         self.result = Some(self.sel.filter(|_| save).map(Rc::to_region));
-        if self.shot.is_none() {
-            unsafe { PostQuitMessage(0) };
-            return;
-        }
-        // The buttons are usually still down here. Stay until they're up, or
-        // the app below would get the releases and open its context menu.
-        if save {
-            self.update(|p| p.shot = Some(ShotStep::Done));
-        }
+        // Buttons and keys are usually still down here. Stay until they're
+        // up, or the app below would get the rest: a release that opens its
+        // context menu, or a key repeating.
         self.close_when_released();
         // In case a release never reaches these windows.
         unsafe { SetTimer(self.mons[0].hwnd, RELEASE_TIMER, 30, None) };
     }
 
-    /// Leaves a finished free-area shot once no mouse button is down.
+    fn can_save(&self) -> bool {
+        self.sel
+            .is_some_and(|s| s.w() >= MIN_SIDE && s.h() >= MIN_SIDE)
+    }
+
+    /// Leaves a finished picker once nothing is held down.
     fn close_when_released(&self) {
-        let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
-        if self.result.is_some() && !down(VK_LBUTTON) && !down(VK_RBUTTON) {
+        const BUTTONS: [u16; 5] = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+        let down = |vk: &u16| unsafe { GetAsyncKeyState(*vk as i32) } < 0;
+        if self.result.is_some() && !BUTTONS.iter().chain(&self.keys_down).any(down) {
             unsafe { PostQuitMessage(0) };
         }
     }
 
-    /// The left button was let go during a free-area shot: start over.
-    fn drop_selection(&mut self) {
-        self.update(|p| {
-            if p.drag.take().is_some() {
-                p.shot = Some(ShotStep::Dropped);
+    /// Whether `t` does anything in this picker.
+    fn uses(&self, t: Trigger) -> bool {
+        let confirm = if self.shot {
+            Control::Shoot
+        } else {
+            Control::Save
+        };
+        t == Trigger::ESC
+            || [Control::Drag, confirm, Control::Cancel]
+                .iter()
+                .any(|&c| self.controls.get(c) == t)
+    }
+
+    /// A mouse button or key went down or up with the pointer at `at`.
+    fn trigger(&mut self, t: Trigger, down: bool, at: (i32, i32)) {
+        if self.result.is_some() {
+            self.close_when_released();
+        } else if t == self.controls.get(Control::Drag) {
+            if down {
+                self.press = Some(at);
+            } else {
+                self.release(Some(at));
             }
-            p.sel = None;
+        } else if down && (t == Trigger::ESC || t == self.controls.get(Control::Cancel)) {
+            self.finish(false);
+        } else if down && self.uses(t) && (!self.shot || self.drag.is_some()) {
+            self.finish(true);
+        }
+    }
+
+    /// Dragging ended at `at`, or somewhere we don't know.
+    fn release(&mut self, at: Option<(i32, i32)>) {
+        self.update(|p| {
+            let drag = p.drag.take();
             p.press = None;
+            if p.shot {
+                // Let go without taking the shot: start over.
+                p.sel = None;
+            } else if let Some(d) = drag {
+                if let Some((x, y)) = at {
+                    p.apply_drag(d, x, y);
+                }
+                if !p.can_save() {
+                    p.sel = None;
+                }
+            }
         });
     }
 
@@ -1085,7 +1018,7 @@ impl Picker {
     fn cursor(&self, i: usize, gx: i32, gy: i32) -> *const u16 {
         let m = &self.mons[i];
         let (lx, ly) = (gx - m.area.l, gy - m.area.t);
-        if self.shot.is_some() {
+        if self.shot {
             return IDC_CROSS;
         }
         if self.press_button.is_some() || self.button_at(i, lx, ly).is_some() {
@@ -1117,8 +1050,46 @@ impl Picker {
 
 const CLASS: &str = "scr8-picker";
 const RELEASE_TIMER: usize = 1;
-/// "Left button is down" flag of mouse messages (MK_LBUTTON).
-const LEFT_DOWN: WPARAM = 0x0001;
+
+/// The mouse button of a message, and whether it went down.
+fn button_event(msg: u32, wparam: WPARAM) -> Option<(controls::Button, bool)> {
+    use controls::Button::*;
+    let side = if wparam >> 16 & 0xFFFF == 1 { X1 } else { X2 };
+    Some(match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => (Left, true),
+        WM_LBUTTONUP => (Left, false),
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => (Right, true),
+        WM_RBUTTONUP => (Right, false),
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => (Middle, true),
+        WM_MBUTTONUP => (Middle, false),
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => (side, true),
+        WM_XBUTTONUP => (side, false),
+        _ => return None,
+    })
+}
+
+/// "This button is down" flag of mouse messages (MK_LBUTTON etc.).
+fn held_flag(button: controls::Button) -> WPARAM {
+    match button {
+        controls::Button::Left => 0x01,
+        controls::Button::Right => 0x02,
+        controls::Button::Middle => 0x10,
+        controls::Button::X1 => 0x20,
+        controls::Button::X2 => 0x40,
+    }
+}
+
+/// All of [`held_flag`].
+const HELD_FLAGS: WPARAM = 0x73;
+
+/// The key of a keyboard message.
+fn key_trigger(wparam: WPARAM, lparam: LPARAM) -> Option<Trigger> {
+    match (lparam >> 16) as u8 {
+        // Sent by a program that only gave the virtual key.
+        0 => controls::key_from_virtual(wparam as u16),
+        scan => controls::key_from_scan(scan, lparam >> 24 & 1 != 0),
+    }
+}
 
 fn register_class() {
     static ONCE: Once = Once::new();
@@ -1214,6 +1185,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = point(lp);
             (x + origin.0, y + origin.1)
         };
+        if let Some((button, down)) = button_event(msg, wparam) {
+            let at = global(lparam);
+            if down {
+                unsafe { SetCapture(hwnd) };
+            } else if wparam & HELD_FLAGS == 0 {
+                // Releasing capture sends a message to this window; our
+                // handler just falls through to the default one then.
+                unsafe { ReleaseCapture() };
+            }
+            // The Save and Cancel buttons and double-clicking the selection
+            // work with the left button whatever the controls are.
+            if button == controls::Button::Left && p.result.is_none() && !p.shot {
+                let (lx, ly) = point(lparam);
+                if down {
+                    if msg == WM_LBUTTONDBLCLK && p.sel.is_some_and(|s| s.contains(at.0, at.1)) {
+                        p.finish(true);
+                        return Some(0);
+                    }
+                    p.press_button = p.button_at(i, lx, ly);
+                    if p.press_button.is_some() {
+                        return Some(0);
+                    }
+                } else if let Some(b) = p.press_button.take() {
+                    if p.button_at(i, lx, ly) == Some(b) {
+                        p.finish(b == Button::Save);
+                    }
+                    return Some(0);
+                }
+            }
+            p.trigger(Trigger::Mouse(button), down, at);
+            // The side buttons want to hear 1 when they've been handled.
+            return Some(LRESULT::from(matches!(
+                msg,
+                WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP
+            )));
+        }
         match msg {
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
@@ -1234,55 +1241,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
                 Some(1)
             }
-            // A finished free-area shot only waits for the buttons.
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_TIMER if p.shot.is_some() && p.result.is_some() => {
+            WM_TIMER => {
                 p.close_when_released();
                 Some(0)
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE
-                if p.shot.is_some() && p.result.is_some() =>
-            {
-                Some(0)
-            }
-            WM_LBUTTONUP if p.shot.is_some() => {
-                unsafe { ReleaseCapture() };
-                p.drop_selection();
-                Some(0)
-            }
-            // The release went elsewhere (e.g. the lock screen came up).
-            WM_MOUSEMOVE if p.shot.is_some() && p.press.is_some() && wparam & LEFT_DOWN == 0 => {
-                p.drop_selection();
-                Some(0)
-            }
-            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK if p.shot.is_some() => {
-                if p.drag.is_some()
-                    && p.sel
-                        .is_some_and(|s| s.w() >= MIN_SIDE && s.h() >= MIN_SIDE)
-                {
-                    p.finish(true);
-                }
-                Some(0)
-            }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                let (gx, gy) = global(lparam);
-                let (lx, ly) = point(lparam);
-                if msg == WM_LBUTTONDBLCLK
-                    && p.shot.is_none()
-                    && p.sel.is_some_and(|s| s.contains(gx, gy))
-                {
-                    p.finish(true);
-                    return Some(0);
-                }
-                unsafe { SetCapture(hwnd) };
-                match p.button_at(i, lx, ly) {
-                    Some(b) => p.press_button = Some(b),
-                    None => p.press = Some((gx, gy)),
-                }
-                Some(0)
-            }
+            // A finished picker only waits for the buttons.
+            WM_MOUSEMOVE if p.result.is_some() => Some(0),
             WM_MOUSEMOVE => {
                 let (gx, gy) = global(lparam);
                 let (lx, ly) = point(lparam);
+                // The release went elsewhere (e.g. the lock screen came up).
+                if p.press.is_some()
+                    && let Trigger::Mouse(b) = p.controls.get(Control::Drag)
+                    && wparam & held_flag(b) == 0
+                {
+                    p.release(None);
+                }
                 let hover = if p.drag.is_none() {
                     p.button_at(i, lx, ly)
                 } else {
@@ -1312,9 +1286,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                                 }
                                 _ => Drag::New((sx, sy)),
                             });
-                            if p.shot.is_some() {
-                                p.shot = Some(ShotStep::Dragging);
-                            }
                         }
                         if let Some(d) = p.drag {
                             p.apply_drag(d, gx, gy);
@@ -1323,36 +1294,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 Some(0)
             }
-            WM_LBUTTONUP => {
-                let (gx, gy) = global(lparam);
-                let (lx, ly) = point(lparam);
-                // Releasing capture sends a message to this window; our
-                // handler just falls through to the default one then.
-                unsafe { ReleaseCapture() };
-                if let Some(b) = p.press_button.take() {
-                    if p.button_at(i, lx, ly) == Some(b) {
-                        p.finish(b == Button::Save);
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                let t = key_trigger(wparam, lparam).filter(|&t| p.uses(t))?;
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                // Not the repeats of a key that's being held.
+                if !down || lparam >> 30 & 1 == 0 {
+                    if down {
+                        p.keys_down.push(wparam as u16);
                     }
-                    return Some(0);
+                    p.trigger(t, down, point(unsafe { GetMessagePos() } as LPARAM));
                 }
-                p.update(|p| {
-                    if let Some(d) = p.drag.take() {
-                        p.apply_drag(d, gx, gy);
-                        if p.sel.is_some_and(|s| s.w() < MIN_SIDE || s.h() < MIN_SIDE) {
-                            p.sel = None;
-                        }
-                    }
-                    p.press = None;
-                });
                 Some(0)
             }
-            WM_KEYDOWN => {
-                match wparam as u16 {
-                    VK_RETURN if p.shot.is_none() => p.finish(true),
-                    VK_ESCAPE => p.finish(false),
-                    _ => {}
+            // Alt is often still down from the hotkey: no beeps then.
+            WM_SYSCHAR => Some(0),
+            WM_KILLFOCUS => {
+                // The release of a key will go elsewhere now.
+                if p.press.is_some()
+                    && matches!(p.controls.get(Control::Drag), Trigger::Key(_))
+                    && p.mon_of(wparam as HWND).is_none()
+                {
+                    p.release(None);
                 }
-                Some(0)
+                None
             }
             WM_CLOSE => {
                 p.finish(false);

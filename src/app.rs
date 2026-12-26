@@ -10,6 +10,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui::{self, Color32, RichText, ViewportCommand};
 
 use crate::config::{BindKind, Config, Encoding, ImageFormat, JPG_QUALITY, PngLevel, Region};
+use crate::controls::{Control, Controls, Trigger};
 use crate::hotkey::Hotkey;
 use crate::ipc::{self, Status, ToService, ToSettings};
 use crate::{autostart, bench, capture, picker};
@@ -17,6 +18,7 @@ use crate::{autostart, bench, capture, picker};
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Binds,
+    Controls,
     Advanced,
 }
 
@@ -65,6 +67,8 @@ pub struct App {
     status: Status,
     tab: Tab,
     recording: Option<(u64, Slot)>,
+    /// The control whose new button or key is awaited.
+    recording_control: Option<Control>,
     selecting: Option<Selecting>,
     wizard: Option<(u64, Wizard)>,
     permission_ok: bool,
@@ -108,6 +112,7 @@ impl App {
             },
             tab: Tab::Binds,
             recording: None,
+            recording_control: None,
             selecting: None,
             wizard: None,
             permission_ok: capture::ensure_permission(),
@@ -170,7 +175,7 @@ impl App {
 
     /// Hides the settings window and runs the picker as a child process.
     fn start_select(&mut self, ctx: &egui::Context, id: u64) {
-        if self.recording.is_some() {
+        if self.is_recording() {
             self.stop_recording();
         }
         let initial = self.bind(id).and_then(|b| b.region);
@@ -208,12 +213,24 @@ impl App {
 
     fn start_recording(&mut self, id: u64, slot: Slot) {
         self.recording = Some((id, slot));
+        self.recording_control = None;
         // Registered hotkeys would swallow the keys we want to see.
         self.tell(ToService::PauseHotkeys);
     }
 
+    fn start_recording_control(&mut self, control: Control) {
+        self.recording = None;
+        self.recording_control = Some(control);
+        self.tell(ToService::PauseHotkeys);
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recording.is_some() || self.recording_control.is_some()
+    }
+
     fn stop_recording(&mut self) {
         self.recording = None;
+        self.recording_control = None;
         self.tell(ToService::ResumeHotkeys);
     }
 
@@ -263,6 +280,11 @@ impl App {
                     self.notice = Some(format!("{} is already used by \"{other}\"", hk.label()));
                     continue;
                 }
+                // Its hotkey would swallow the key while the screen is frozen.
+                if hk.bare_key().is_some_and(|k| self.cfg.controls.uses_key(k)) {
+                    self.notice = Some(format!("{} is already used in Controls", hk.label()));
+                    continue;
+                }
                 if let Some(b) = self.bind_mut(id) {
                     match slot {
                         Slot::Shot => b.hotkey = Some(hk),
@@ -273,6 +295,64 @@ impl App {
                 self.save();
                 self.stop_recording();
                 return;
+            }
+        }
+    }
+
+    /// Waits for a mouse button or key for a control.
+    fn handle_recording_control(&mut self, ctx: &egui::Context) {
+        let Some(control) = self.recording_control else {
+            return;
+        };
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                // On release, so the rest of the click doesn't press
+                // whatever is under the pointer.
+                egui::Event::PointerButton {
+                    button,
+                    pressed: false,
+                    ..
+                } => Trigger::from_button(*button),
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => Trigger::from_key(physical_key.unwrap_or(*key)),
+                _ => None,
+            })
+        });
+        let Some(trigger) = pressed else {
+            return;
+        };
+        if trigger == Trigger::ESC && control != Control::Cancel {
+            self.stop_recording();
+            return;
+        }
+        let bind = self.cfg.binds.iter().find(|b| {
+            [&b.hotkey, &b.edit_hotkey]
+                .into_iter()
+                .flatten()
+                .any(|h| h.bare_key() == Some(trigger.label()))
+        });
+        let taken_by = match bind {
+            Some(b) => Some(b.name.clone()),
+            None => (self.cfg.controls.set(control, trigger))
+                .err()
+                .map(|c| c.label().to_owned()),
+        };
+        match taken_by {
+            Some(other) => {
+                self.notice = Some(format!(
+                    "{} is already used by \"{other}\"",
+                    trigger.label()
+                ));
+            }
+            None => {
+                self.notice = None;
+                self.save();
+                self.stop_recording();
             }
         }
     }
@@ -328,7 +408,7 @@ impl App {
 
         if ctx.input(|i| i.viewport().close_requested()) {
             // Hotkeys are paused while recording; don't leave them off.
-            if self.recording.is_some() {
+            if self.is_recording() {
                 self.stop_recording();
             }
             if self.cfg.keep_settings_open {
@@ -377,6 +457,8 @@ impl App {
 
         let mut delete = None;
         let mut action: Option<(u64, Action)> = None;
+        let [drag, shoot] =
+            [Control::Drag, Control::Shoot].map(|c| self.cfg.controls.get(c).label());
         let orange = Color32::from_rgb(255, 170, 40);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -475,12 +557,18 @@ impl App {
                                     ui.horizontal(|ui| {
                                         if free {
                                             ui.label(
-                                                RichText::new(
-                                                    "Hold left + drag, click right to save",
-                                                )
+                                                RichText::new(format!(
+                                                    "{drag} + drag, then {shoot}"
+                                                ))
                                                 .weak(),
                                             )
-                                            .on_hover_text(FREE_HELP);
+                                            .on_hover_text(format!(
+                                                "Press the hotkey: the screen freezes.\n\
+                                                 1.  Hold {drag} and drag over the area.\n\
+                                                 2.  Still holding it, press {shoot} to save.\n\
+                                                 Letting go of {drag} clears the area. \
+                                                 Change the buttons on the Controls tab."
+                                            ));
                                             return;
                                         }
                                         let label = if b.region.is_some() {
@@ -581,6 +669,63 @@ impl App {
                 }
             }
         }
+    }
+
+    fn controls_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Mouse buttons and keys that work while the screen is frozen. \
+                 A button or key that's already taken swaps places.",
+            )
+            .weak(),
+        );
+        ui.add_space(6.0);
+        let mut record = None;
+        for control in Control::ALL {
+            let recording = self.recording_control == Some(control);
+            egui::Frame::group(ui.style())
+                .inner_margin(10.0)
+                .corner_radius(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(control.label()).strong());
+                            ui.label(RichText::new(control.hint()).weak());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let text = if recording {
+                                RichText::new("Press a button or key…")
+                                    .color(Color32::from_rgb(255, 170, 40))
+                            } else {
+                                RichText::new(self.cfg.controls.get(control).label()).strong()
+                            };
+                            let button = egui::Button::new(text).min_size(egui::vec2(170.0, 28.0));
+                            if ui.add(button).on_hover_text("Click to change").clicked() {
+                                record = Some(control);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(control) = record {
+            self.start_recording_control(control);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let changed = self.cfg.controls != Controls::default();
+            if ui
+                .add_enabled(changed, egui::Button::new("Reset to defaults"))
+                .clicked()
+            {
+                self.cfg.controls = Controls::default();
+                self.save();
+            }
+            if self.recording_control.is_some_and(|c| c != Control::Cancel) {
+                ui.label(RichText::new("Esc: leave it as it was").weak());
+            }
+        });
     }
 
     fn advanced_tab(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -815,6 +960,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_recording(&ctx);
+        // While a control waits for a mouse button, clicks only mean that.
+        let locked = self.recording_control.is_some();
+        self.handle_recording_control(&ctx);
 
         // Continue the new-bind flow once the window is back.
         if self.selecting.is_none()
@@ -834,9 +982,17 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("tabs").show(ui, |ui| {
+            if locked {
+                ui.disable();
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Binds, RichText::new("Binds").size(15.0));
+                ui.selectable_value(
+                    &mut self.tab,
+                    Tab::Controls,
+                    RichText::new("Controls").size(15.0),
+                );
                 ui.selectable_value(
                     &mut self.tab,
                     Tab::Advanced,
@@ -878,6 +1034,14 @@ impl eframe::App for App {
             }
             match self.tab {
                 Tab::Binds => self.binds_tab(ui),
+                Tab::Controls => {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        if locked {
+                            ui.disable();
+                        }
+                        self.controls_tab(ui);
+                    });
+                }
                 Tab::Advanced => {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.advanced_tab(ui, frame));
                 }
@@ -888,11 +1052,6 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
-
-const FREE_HELP: &str = "Press the hotkey: the screen freezes.\n\
-    1.  Hold the left mouse button and drag over the area.\n\
-    2.  Still holding it, click the right button to save.\n\
-    Letting go of the left button clears the area. Esc cancels.";
 
 /// Middle column of a bind card. A fixed width lines the buttons up across
 /// all cards; long values are cut with an ellipsis.

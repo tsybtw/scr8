@@ -39,6 +39,11 @@ impl Hotkey {
         (has_mod || is_fkey).then_some(hk)
     }
 
+    /// The key's label if no modifier goes with it.
+    pub fn bare_key(&self) -> Option<&str> {
+        (!(self.ctrl || self.alt || self.shift || self.meta)).then_some(&self.key)
+    }
+
     pub fn to_global(&self) -> Option<HotKey> {
         let code = KEYS.iter().find(|(_, _, l)| *l == self.key)?.1;
         let mut mods = Modifiers::empty();
@@ -81,6 +86,20 @@ impl Hotkey {
         parts.push(&self.key);
         parts.join(" + ")
     }
+}
+
+/// The label of a key, if it's one we know.
+pub fn key_label(key: Key) -> Option<&'static str> {
+    KEYS.iter().find(|(k, _, _)| *k == key).map(|k| k.2)
+}
+
+pub fn known_label(label: &str) -> Option<&'static str> {
+    KEYS.iter().find(|(_, _, l)| *l == label).map(|k| k.2)
+}
+
+#[cfg(all(test, windows))]
+pub fn labels() -> impl Iterator<Item = &'static str> {
+    KEYS.iter().map(|k| k.2)
 }
 
 #[rustfmt::skip]

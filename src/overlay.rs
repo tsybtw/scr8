@@ -12,23 +12,24 @@ use eframe::egui::{
 };
 
 use crate::capture::{self, Frame, Part};
-use crate::config::Region;
-use crate::look::{self, Mouse, ShotStep};
+use crate::config::{Config, Region};
+use crate::controls::{Control, Controls, Trigger};
+use crate::look;
 
 const ACCENT: Color32 = Color32::from_rgb(look::ACCENT.0, look::ACCENT.1, look::ACCENT.2);
 const HANDLE: f32 = look::HANDLE;
 
 pub fn run(initial: Option<Region>) {
-    show(initial, None);
+    show(initial, false);
 }
 
 /// Free-area shot: drag with the left button held, click the right one to
-/// confirm. Prints "width,height", a newline and the raw pixels.
+/// confirm (or what the user chose instead, see [`Controls`]). Prints "width,height", a newline and the raw pixels.
 pub fn run_shot() {
-    show(None, Some(ShotStep::Start));
+    show(None, true);
 }
 
-fn show(initial: Option<Region>, shot: Option<ShotStep>) {
+fn show(initial: Option<Region>, shot: bool) {
     let options = eframe::NativeOptions {
         viewport: overlay_builder().with_title("scr8 — select area"),
         ..Default::default()
@@ -74,7 +75,7 @@ struct Monitor {
     tex: Option<TextureHandle>,
     /// The frozen screen, kept for free-area shots.
     frame: Option<Frame>,
-    /// Where the Save/Esc buttons were last drawn, in window points.
+    /// Where the Save/Cancel buttons were last drawn, in window points.
     bar: Option<Rect>,
 }
 
@@ -91,23 +92,26 @@ struct Overlay {
     /// Selection in native global coordinates.
     sel: Option<Rect>,
     drag: Option<Drag>,
-    /// Where the primary button went down (window points), until released.
+    /// The button or key that drags is down.
+    pressed: bool,
+    /// Where the pointer was then (native units).
     press: Option<Pos2>,
-    /// The Save/Esc panel as last laid out.
+    /// Where the pointer was last seen (native units).
+    pointer: Option<Pos2>,
+    /// The Save/Cancel panel as last laid out.
     panel: Option<Rect>,
-    /// Set for a free-area shot, unset when editing a bind's area.
-    shot: Option<ShotStep>,
-    /// Left and right button state during a free-area shot.
-    held: [bool; 2],
-    /// When the shot was confirmed.
-    done_at: Option<Instant>,
-    /// Pictures for the instructions, in the order of `Mouse::ALL`.
-    mice: Vec<TextureHandle>,
+    /// A free-area shot, rather than editing a bind's area.
+    shot: bool,
+    controls: Controls,
+    /// Buttons and keys that are down.
+    held: Vec<Trigger>,
+    /// When the user finished, and whether that was to save.
+    done: Option<(Instant, bool)>,
     ready: bool,
 }
 
 impl Overlay {
-    fn new(initial: Option<Region>, shot: Option<ShotStep>) -> Self {
+    fn new(initial: Option<Region>, shot: bool) -> Self {
         Self {
             monitors: Vec::new(),
             sel: initial.map(|r| {
@@ -117,12 +121,14 @@ impl Overlay {
                 )
             }),
             drag: None,
+            pressed: false,
             press: None,
+            pointer: None,
             panel: None,
             shot,
-            held: [false; 2],
-            done_at: None,
-            mice: Vec::new(),
+            controls: Config::load().controls,
+            held: Vec::new(),
+            done: None,
             ready: false,
         }
     }
@@ -158,19 +164,6 @@ impl Overlay {
 
     fn init(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.ready = true;
-        if self.shot.is_some() {
-            let k = ctx.pixels_per_point();
-            let size = [look::MOUSE_SIZE.0, look::MOUSE_SIZE.1].map(|v| (v * k).round() as usize);
-            self.mice = Mouse::ALL
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let px = m.pixels(size[0], size[1]);
-                    let img = ColorImage::from_rgba_premultiplied(size, &px);
-                    ctx.load_texture(format!("mouse{i}"), img, TextureOptions::LINEAR)
-                })
-                .collect();
-        }
         let Some(window) = frame.winit_window() else {
             return;
         };
@@ -213,7 +206,7 @@ impl Overlay {
                 attempts: 0,
                 settled_frames: 0,
                 tex,
-                frame: frame.filter(|_| self.shot.is_some()),
+                frame: frame.filter(|_| self.shot),
                 bar: None,
             });
         }
@@ -229,7 +222,11 @@ impl Overlay {
         })
     }
 
+    /// Hands over the result and exits.
     fn finish(&self) {
+        if self.shot {
+            self.deliver();
+        }
         if let Some(r) = self.region() {
             println!("{}", r.to_arg());
             std::process::exit(0);
@@ -268,55 +265,76 @@ impl Overlay {
         std::process::exit(i32::from(!written));
     }
 
-    /// One pointer event of a free-area shot; `pos` is in native units.
-    fn shot_event(&mut self, ev: &egui::Event, to_native: impl Fn(Pos2) -> Pos2) {
-        use egui::PointerButton::{Primary, Secondary};
-        match *ev {
-            egui::Event::PointerButton {
-                pos,
-                button: button @ (Primary | Secondary),
-                pressed,
-                ..
-            } => {
-                self.held[usize::from(button == Secondary)] = pressed;
-                if self.done_at.is_some() {
-                    return;
+    /// A mouse button or key went down or up with the pointer at
+    /// `self.pointer`.
+    fn trigger(&mut self, t: Trigger, down: bool) {
+        self.held.retain(|&h| h != t);
+        if down {
+            self.held.push(t);
+        }
+        if self.done.is_some() {
+            return;
+        }
+        let is = |c| t == self.controls.get(c);
+        let confirm = if self.shot {
+            Control::Shoot
+        } else {
+            Control::Save
+        };
+        if is(Control::Drag) {
+            self.pressed = down;
+            if down {
+                self.press = self.pointer;
+                return;
+            }
+            self.press = None;
+            let drag = self.drag.take();
+            if self.shot {
+                // Let go without taking the shot: start over.
+                self.sel = None;
+            } else if let Some(d) = drag {
+                if let Some(at) = self.pointer {
+                    self.apply_drag(d, at);
                 }
-                match (button, pressed) {
-                    (Primary, true) => self.press = Some(pos),
-                    (Primary, false) => {
-                        // Let go without confirming: start over.
-                        if self.drag.take().is_some() {
-                            self.shot = Some(ShotStep::Dropped);
-                        }
-                        self.press = None;
-                        self.sel = None;
-                    }
-                    (_, true)
-                        if self.drag.is_some()
-                            && self
-                                .sel
-                                .is_some_and(|s| s.width() >= 3.0 && s.height() >= 3.0) =>
-                    {
-                        self.shot = Some(ShotStep::Done);
-                        self.done_at = Some(Instant::now());
-                    }
-                    _ => {}
+                if !self.can_save() {
+                    self.sel = None;
                 }
             }
-            egui::Event::PointerMoved(pos) if self.done_at.is_none() => {
-                if let Some(start) = self.press
-                    && self.drag.is_none()
-                    && start.distance(pos) > 4.0
-                {
-                    self.drag = Some(Drag::New(to_native(start)));
-                    self.shot = Some(ShotStep::Dragging);
-                }
-                if let Some(d) = self.drag {
-                    self.apply_drag(d, to_native(pos));
-                }
-            }
-            _ => {}
+        } else if down && t == Trigger::ESC {
+            std::process::exit(1);
+        } else if down && is(Control::Cancel) {
+            self.done = Some((Instant::now(), false));
+        } else if down && is(confirm) && self.can_save() && (!self.shot || self.drag.is_some()) {
+            self.done = Some((Instant::now(), true));
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        self.sel
+            .is_some_and(|s| s.width() >= 3.0 && s.height() >= 3.0)
+    }
+
+    /// The pointer moved to `at` (native units).
+    fn pointer_moved(&mut self, at: Pos2, to_local: impl Fn(Pos2) -> Pos2) {
+        self.pointer = Some(at);
+        if !self.pressed || self.done.is_some() {
+            return;
+        }
+        let start = *self.press.get_or_insert(at);
+        if self.drag.is_none() && to_local(start).distance(to_local(at)) > 4.0 {
+            // Decide what the drag does from where it began.
+            let local = to_local(start);
+            let sel = self
+                .sel
+                .map(|s| (s, Rect::from_min_max(to_local(s.min), to_local(s.max))));
+            self.drag = Some(match sel.map(|(s, l)| (s, l, edge_hit(l, local))) {
+                Some((_, _, Some((l, t, r, b)))) => Drag::Resize(l, t, r, b),
+                Some((s, l, None)) if l.contains(local) => Drag::Move(s.min - start),
+                _ => Drag::New(start),
+            });
+        }
+        if let Some(d) = self.drag {
+            self.apply_drag(d, at);
         }
     }
 
@@ -371,61 +389,52 @@ impl Overlay {
         }
 
         // Clicks only: the Save button on top takes its own clicks, and a
-        // double-click inside the selection saves it.
+        // double-click inside the selection saves it, whatever the controls.
         let resp = ui.interact(screen, ui.id().with(("screen", idx)), Sense::click());
         let local_sel =
             |sel: Option<Rect>| sel.map(|s| Rect::from_min_max(to_local(s.min), to_local(s.max)));
 
-        // Selection dragging reads raw pointer events instead of egui's
+        // Dragging and the other controls read raw pointer events instead of egui's
         // per-frame drag state, so a press, moves and release that all land
         // in one slow frame (software rendering) still count.
         let bar = self.monitors[idx].bar;
         for ev in ui.input(|i| i.events.clone()) {
-            if self.shot.is_some() {
-                self.shot_event(&ev, to_native);
-                continue;
-            }
             match ev {
                 egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     ..
                 } => {
-                    if pressed {
-                        self.press = (!bar.is_some_and(|b| b.contains(pos))).then_some(pos);
-                    } else {
-                        if let Some(d) = self.drag.take() {
-                            self.apply_drag(d, to_native(pos));
-                            if self
-                                .sel
-                                .is_some_and(|s| s.width() < 3.0 || s.height() < 3.0)
-                            {
-                                self.sel = None;
-                            }
-                        }
-                        self.press = None;
+                    self.pointer = Some(to_native(pos));
+                    // The Save and Cancel buttons take their own clicks.
+                    let on_bar = pressed
+                        && button == egui::PointerButton::Primary
+                        && bar.is_some_and(|b| b.contains(pos));
+                    if let Some(t) = Trigger::from_button(button).filter(|_| !on_bar) {
+                        self.trigger(t, pressed);
                     }
                 }
-                egui::Event::PointerMoved(pos) => {
-                    if let Some(start) = self.press
-                        && self.drag.is_none()
-                        && start.distance(pos) > 4.0
-                    {
-                        // Decide what the drag does from where the button went down.
-                        let sel_local = local_sel(self.sel);
-                        self.drag = Some(match (sel_local.map(|s| edge_hit(s, start)), self.sel) {
-                            (Some(Some(edges)), _) => {
-                                Drag::Resize(edges.0, edges.1, edges.2, edges.3)
-                            }
-                            (Some(None), Some(s)) if sel_local.unwrap().contains(start) => {
-                                Drag::Move(s.min - to_native(start))
-                            }
-                            _ => Drag::New(to_native(start)),
-                        });
+                egui::Event::PointerMoved(pos) => self.pointer_moved(to_native(pos), to_local),
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat: false,
+                    ..
+                } => {
+                    if let Some(t) = Trigger::from_key(physical_key.unwrap_or(key)) {
+                        self.trigger(t, pressed);
                     }
-                    if let Some(d) = self.drag {
-                        self.apply_drag(d, to_native(pos));
+                }
+                // The release of a key will go elsewhere now.
+                egui::Event::WindowFocused(false)
+                    if matches!(self.controls.get(Control::Drag), Trigger::Key(_)) =>
+                {
+                    self.pressed = false;
+                    self.press = None;
+                    if self.drag.take().is_some() && self.shot && self.done.is_none() {
+                        self.sel = None;
                     }
                 }
                 _ => {}
@@ -435,7 +444,8 @@ impl Overlay {
         let pointer = ui.ctx().pointer_hover_pos();
         let local_sel = local_sel(self.sel);
         let hover_kind = pointer.and_then(|p| local_sel.map(|s| edge_hit(s, p)));
-        if self.shot.is_none()
+        if !self.shot
+            && self.done.is_none()
             && resp.double_clicked()
             && local_sel
                 .is_some_and(|s| s.contains(resp.interact_pointer_pos().unwrap_or_default()))
@@ -444,7 +454,7 @@ impl Overlay {
         }
 
         let cursor = match (self.drag, hover_kind) {
-            _ if self.shot.is_some() => CursorIcon::Crosshair,
+            _ if self.shot => CursorIcon::Crosshair,
             (Some(Drag::Move(_)), _) => CursorIcon::Grabbing,
             (Some(Drag::Resize(l, t, r, b)), _) | (None, Some(Some((l, t, r, b)))) => {
                 resize_cursor(l, t, r, b)
@@ -497,7 +507,7 @@ impl Overlay {
                 s.right_bottom(),
             ];
             // A free-area shot can't be resized afterwards: no handles.
-            for c in corners.into_iter().filter(|_| self.shot.is_none()) {
+            for c in corners.into_iter().filter(|_| !self.shot) {
                 painter.rect_filled(
                     Rect::from_center_size(c, Vec2::splat(look::HANDLE)),
                     1.0,
@@ -517,11 +527,7 @@ impl Overlay {
             draw_badge(&painter, Rect::from_min_size(at, size), galley);
 
             self.monitors[idx].bar = None;
-            if let Some(step) = self.shot {
-                if screen.intersects(s) {
-                    self.draw_card(&painter, step, |size| below(screen, s, size));
-                }
-            } else if self.drag.is_none() && screen.intersects(s) {
+            if !self.shot && self.drag.is_none() && screen.intersects(s) {
                 match self.buttons(ui, screen, s) {
                     Some(true) => self.finish(),
                     Some(false) => std::process::exit(1),
@@ -529,88 +535,18 @@ impl Overlay {
                 }
                 self.monitors[idx].bar = self.panel;
             }
-        } else if let Some(step) = self.shot {
-            self.draw_card(&painter, step, |size| {
-                Pos2::new(
-                    screen.center().x - size.x / 2.0,
-                    screen.min.y + look::HINT_TOP,
-                )
-            });
-        } else {
-            let galley = badge_galley(&painter, look::HINT);
-            let size = galley.size() + 2.0 * Vec2::from(look::BADGE_PAD);
-            let at = Pos2::new(
-                screen.center().x - size.x / 2.0,
-                screen.min.y + look::HINT_TOP,
-            );
-            draw_badge(&painter, Rect::from_min_size(at, size), galley);
         }
 
-        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-        if esc {
-            std::process::exit(1);
-        }
-        if let Some(at) = self.done_at {
+        if let Some((at, save)) = self.done {
             // The app below shouldn't get the button releases. The time
             // limit is for a release that never reaches these windows.
-            if self.held == [false; 2] || at.elapsed() > Duration::from_secs(3) {
-                self.deliver();
+            if self.held.is_empty() || at.elapsed() > Duration::from_secs(3) {
+                if save {
+                    self.finish();
+                }
+                std::process::exit(1);
             }
             ui.ctx().request_repaint_after(Duration::from_millis(30));
-        }
-        if enter && self.shot.is_none() {
-            self.finish();
-        }
-    }
-
-    /// Instructions of a free-area shot; `place` gets the size and returns
-    /// the top-left corner.
-    fn draw_card(&self, painter: &egui::Painter, step: ShotStep, place: impl FnOnce(Vec2) -> Pos2) {
-        let rows: Vec<_> = look::shot_card(step)
-            .iter()
-            .map(|row| {
-                let font = FontId::proportional(look::BADGE_FONT);
-                let galley = painter.layout_no_wrap(row.text.to_owned(), font, color(row.color));
-                let h = match row.mouse {
-                    Some(_) => galley.size().y.max(look::MOUSE_SIZE.1),
-                    None => galley.size().y,
-                };
-                (row.mouse, galley, h)
-            })
-            .collect();
-        let indent = if rows.iter().any(|r| r.0.is_some()) {
-            look::MOUSE_SIZE.0 + look::MOUSE_GAP
-        } else {
-            0.0
-        };
-        let pad = Vec2::from(look::CARD_PAD);
-        let text_w = rows.iter().map(|r| r.1.size().x).fold(0.0, f32::max);
-        let rows_h: f32 = rows.iter().map(|r| r.2).sum();
-        let gaps = (rows.len() as f32 - 1.0) * look::CARD_ROW_GAP;
-        let size = Vec2::new(indent + text_w, rows_h + gaps) + 2.0 * pad;
-        let rect = Rect::from_min_size(place(size), size);
-        painter.rect_filled(
-            rect,
-            look::CARD_RADIUS,
-            Color32::from_black_alpha(look::CARD_ALPHA),
-        );
-        let mut at = rect.min + pad;
-        for (mouse, galley, h) in rows {
-            if let Some(tex) = mouse
-                .and_then(|m| Mouse::ALL.iter().position(|&a| a == m))
-                .and_then(|i| self.mice.get(i))
-            {
-                let size = Vec2::from(look::MOUSE_SIZE);
-                painter.image(
-                    tex.id(),
-                    Rect::from_min_size(at + Vec2::new(0.0, (h - size.y) / 2.0), size),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            let top = (h - galley.size().y) / 2.0;
-            painter.galley(at + Vec2::new(indent, top), galley, Color32::WHITE);
-            at.y += h + look::CARD_ROW_GAP;
         }
     }
 }
@@ -760,7 +696,7 @@ fn badge_galley(painter: &egui::Painter, text: &str) -> std::sync::Arc<egui::Gal
     )
 }
 
-/// Size label / hint: white text on translucent black.
+/// Size label: white text on translucent black.
 fn draw_badge(painter: &egui::Painter, rect: Rect, galley: std::sync::Arc<egui::Galley>) {
     painter.rect_filled(
         rect,
@@ -775,8 +711,8 @@ fn draw_badge(painter: &egui::Painter, rect: Rect, galley: std::sync::Arc<egui::
 }
 
 impl Overlay {
-    /// Draws the Save / Esc panel under the selection (same layout as the
-    /// Windows picker). Returns `Some(true)` for Save, `Some(false)` for Esc.
+    /// Draws the Save / Cancel panel under the selection (same layout as the
+    /// Windows picker). Returns `Some(true)` for Save, `Some(false)` for Cancel.
     fn buttons(&mut self, ui: &mut egui::Ui, screen: Rect, s: Rect) -> Option<bool> {
         let painter = ui.painter().clone();
         let font = FontId::proportional(look::BUTTON_FONT);

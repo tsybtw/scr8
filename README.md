@@ -93,7 +93,13 @@ combination. Then, in any app:
    screenshot is saved.
 
 If you let go of the left button first, the area is cleared and you can drag
-again. **Esc** cancels. The steps are also shown on the screen.
+again. **Esc** cancels.
+
+**Your own buttons and keys:** on the **Controls** tab you can change what
+selects the area, takes the screenshot, saves the area and cancels. Click the
+current button, then press the mouse button (side buttons work too) or key you
+want. If it's already taken, the two swap places. **Esc** always cancels, and
+**Reset to defaults** brings everything back.
 
 **Bind buttons:**
 

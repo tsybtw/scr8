@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::controls::Controls;
 use crate::hotkey::Hotkey;
 
 /// Screen rectangle in the OS's native global coordinates:
@@ -137,6 +138,8 @@ pub struct Config {
     pub format: ImageFormat,
     pub png_level: PngLevel,
     pub jpg_quality: u8,
+    /// Mouse buttons and keys of the area picker.
+    pub controls: Controls,
     pub autostart: bool,
     /// Keep the settings window process loaded (opens instantly) instead of
     /// unloading it when closed (saves memory).
@@ -151,6 +154,7 @@ impl Default for Config {
             format: ImageFormat::default(),
             png_level: PngLevel::default(),
             jpg_quality: 90,
+            controls: Controls::default(),
             autostart: true,
             keep_settings_open: true,
             next_id: 0,
@@ -240,6 +244,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(old).unwrap();
         assert_eq!(cfg.binds[0].kind, BindKind::Fixed);
         assert_eq!(cfg.encoding(), Encoding::Png(PngLevel::Best));
+        assert_eq!(cfg.controls, Controls::default());
     }
 
     #[test]
